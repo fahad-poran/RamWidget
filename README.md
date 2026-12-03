@@ -1,6 +1,6 @@
-# RAM Widget
+﻿# RAM Widget
 
-A tiny desktop widget for Windows 10/11 that lists the apps using the most RAM, with their icons, and lets you end any of them with one click. It uses only about **4–10 MB of RAM** itself.
+A tiny desktop widget for Windows 10/11 that lists the apps using the most RAM, with their icons, and lets you end any of them with one click. It uses only about **4â€“10 MB of RAM** itself.
 
 ![screenshot](screenshot.png)
 
@@ -16,15 +16,17 @@ This installs it to `%LOCALAPPDATA%\RamWidget`, adds it to the Start Menu, sets 
 
 Or download `RamWidget.exe` from [Releases](https://github.com/fahad-poran/RamWidget/releases/latest) and double-click it.
 
-> The exe is not code-signed, so Windows SmartScreen may say "Windows protected your PC". Click **More info → Run anyway**.
+> The exe is not code-signed, so Windows SmartScreen may say "Windows protected your PC". Click **More info â†’ Run anyway**.
 
 ## Use
 
-- **×** next to an app → turns into **End?** → click again within 3 s to end the app (all of its processes).
-- **Clean Cache** → **Sure? Click** → click again to:
+- **Ã—** next to an app â†’ turns into **End?** â†’ click again within 3 s to end the app (all of its processes).
+- **Clean Cache** â†’ **Sure? Click** â†’ click again to:
   - ask every running app to hand back RAM it is not actively using, and
   - delete temp files older than 24 hours from `%TEMP%`, `C:\Windows\Temp`, `CrashDumps` and the Windows web cache. Files that are in use, read-only or newer than 24 hours are left alone.
 - Drag the widget anywhere; it remembers where you put it.
+
+Known limit: modern Store apps (Calculator, Settings) draw their windows from a separate host process, so double-clicking them shows "No window to open".
 - Right-click for options: Always on top, number of apps (8/10/12/15), refresh rate, Start with Windows, Open Task Manager, Close.
 
 Windows' own core processes (csrss, svchost, dwm, ...) are hidden so they can't be ended by mistake. Apps running as administrator can only be ended if the widget also runs as administrator.

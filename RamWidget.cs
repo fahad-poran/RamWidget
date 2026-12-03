@@ -38,6 +38,17 @@ static class Native
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
     [DllImport("kernel32.dll")] public static extern bool K32EmptyWorkingSet(IntPtr h);
+    public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
+    [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr h);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int val, int size);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -65,6 +76,7 @@ class Entry
     public string Key;        // e.g. "chrome.exe"
     public string Display;    // e.g. "Google Chrome"
     public Bitmap Icon;
+    public string ExePath;    // full path of the exe, if readable
     public long Bytes;        // summed private working set of all its processes
     public int Count;         // number of processes
     public int Pid;           // one pid, used to find the exe path
@@ -120,6 +132,7 @@ class Widget : Form
     string armedKey; DateTime armedUntil;
     string status; DateTime statusUntil;
     bool hoverClean, cleanArmed, cleaning; DateTime cleanUntil;
+    Point pressAt; bool pressed;
 
     int S(int v) { return (int)Math.Round(v * s); }
 
@@ -128,6 +141,7 @@ class Widget : Form
         Text = "RAM Widget";
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
+        MaximizeBox = false;
         StartPosition = FormStartPosition.Manual;
         BackColor = Bg;
         Opacity = 0.95;
@@ -258,6 +272,7 @@ class Widget : Form
             Native.CloseHandle(h);
         }
         if (path == null) return;
+        en.ExePath = path;
 
         try
         {
@@ -413,6 +428,14 @@ class Widget : Form
         int r = RowAt(e.Location);
         bool hb = r >= 0 && BtnRect(r).Contains(e.Location);
         bool hc = CleanRect().Contains(e.Location);
+        if (pressed && e.Button == MouseButtons.Left &&
+            (Math.Abs(e.X - pressAt.X) > SystemInformation.DragSize.Width || Math.Abs(e.Y - pressAt.Y) > SystemInformation.DragSize.Height))
+        {
+            pressed = false;
+            Native.ReleaseCapture();
+            Native.SendMessage(Handle, 0xA1 /* WM_NCLBUTTONDOWN */, (IntPtr)2 /* HTCAPTION */, IntPtr.Zero);
+            return;
+        }
         if (r != hover || hb != hoverBtn || hc != hoverClean) { hover = r; hoverBtn = hb; hoverClean = hc; Invalidate(); }
     }
 
@@ -447,9 +470,79 @@ class Widget : Form
             return;
         }
         if (armedKey != null) { armedKey = null; Invalidate(); }
-        // drag the widget from anywhere else
-        Native.ReleaseCapture();
-        Native.SendMessage(Handle, 0xA1 /* WM_NCLBUTTONDOWN */, (IntPtr)2 /* HTCAPTION */, IntPtr.Zero);
+        if (r >= 0 && e.Clicks == 2) { pressed = false; OpenApp(top[r]); BeginInvoke((MethodInvoker)Trim); return; }
+        // otherwise: drag the widget once the mouse moves a few pixels
+        pressed = true; pressAt = e.Location;
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); pressed = false; }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0xA3 /* WM_NCLBUTTONDBLCLK: never maximize */) return;
+        base.WndProc(ref m);
+    }
+
+    // ------------------------------------------------------------------ open app
+    void OpenApp(Entry en)
+    {
+        string name = en.Key.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? en.Key.Substring(0, en.Key.Length - 4) : en.Key;
+        HashSet<int> pids = new HashSet<int>();
+        foreach (Process p in Process.GetProcessesByName(name))
+        {
+            try { if (p.SessionId == mySession) pids.Add(p.Id); } catch { }
+            finally { p.Dispose(); }
+        }
+
+        IntPtr found = IntPtr.Zero;
+        Native.EnumWindows(delegate (IntPtr h, IntPtr l)
+        {
+            int pid;
+            Native.GetWindowThreadProcessId(h, out pid);
+            if (!pids.Contains(pid) || !Native.IsWindowVisible(h)) return true;
+            if (Native.GetWindow(h, 4 /* GW_OWNER */) != IntPtr.Zero) return true;
+            if (Native.GetWindowTextLength(h) == 0) return true;
+            if ((Native.GetWindowLong(h, -20 /* GWL_EXSTYLE */) & 0x80 /* TOOLWINDOW */) != 0) return true;
+            int cloaked = 0;
+            try { Native.DwmGetWindowAttribute(h, 14 /* DWMWA_CLOAKED */, out cloaked, 4); } catch { }
+            if (cloaked != 0) return true;
+            found = h;
+            return false; // EnumWindows goes front-to-back, so this is the most recent window
+        }, IntPtr.Zero);
+
+        if (found != IntPtr.Zero)
+        {
+            if (Native.IsIconic(found)) Native.ShowWindow(found, 9 /* SW_RESTORE */);
+            Native.SetForegroundWindow(found);
+            return;
+        }
+
+        // no window (e.g. hidden in the tray): launching it again shows most such apps
+        if (en.ExePath != null && !IsConsoleExe(en.ExePath))
+        {
+            try { Process.Start(new ProcessStartInfo(en.ExePath) { UseShellExecute = true }); return; }
+            catch { }
+        }
+        status = "No window to open for " + en.Display;
+        statusUntil = DateTime.Now.AddSeconds(4);
+        Invalidate();
+    }
+
+    // reads the PE header: subsystem 3 = console program (never re-launched)
+    static bool IsConsoleExe(string path)
+    {
+        try
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (BinaryReader br = new BinaryReader(fs))
+            {
+                fs.Position = 0x3C;
+                int pe = br.ReadInt32();
+                fs.Position = pe + 0x5C;
+                return br.ReadUInt16() == 3;
+            }
+        }
+        catch { return true; } // unsure -> don't launch
     }
 
     protected override void OnResizeEnd(EventArgs e) { base.OnResizeEnd(e); SaveSettings(); }
