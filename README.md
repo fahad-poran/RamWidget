@@ -20,6 +20,7 @@ Or download `RamWidget.exe` from [Releases](https://github.com/fahad-poran/RamWi
 
 ## Use
 
+- **CPU usage** → overall CPU % next to the RAM figures, and a CPU column for every app (same per-app % as Task Manager). Click the **CPU** or **RAM** column heading to sort by it; the choice is remembered.
 - **System tray icon** (blue memory icon) → left-click to show / hide the widget; hover to see RAM usage; right-click for Show/Hide, Always on top and Exit. If you hide the widget, it starts hidden in the tray next time too. On Windows 11 new tray icons go under the **^** arrow; drag it onto the taskbar to keep it visible.
 - **Search box** → type part of an app's name to find any running app (not just the top ones). **Enter** opens the first match, **Esc** clears.
 - **Pin icon** (top-right) → keeps the widget on top of all other windows; click again to unpin.

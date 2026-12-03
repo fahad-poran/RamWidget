@@ -39,6 +39,7 @@ static class Native
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
     [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
     [DllImport("kernel32.dll")] public static extern bool K32EmptyWorkingSet(IntPtr h);
+    [DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
     public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
     [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
@@ -79,6 +80,7 @@ class Entry
     public Bitmap Icon;
     public string ExePath;    // full path of the exe, if readable
     public long Bytes;        // summed private working set of all its processes
+    public double Cpu;        // summed CPU % of all its processes
     public int Count;         // number of processes
     public int Pid;           // one pid, used to find the exe path
     public bool Resolved;
@@ -119,6 +121,12 @@ class Widget : Form
     int pad, rowH, headH, footH, iconSz, btnSz;
     Font fName, fSmall, fHead, fBtn, fIcon;
     TextBox search;
+    int W;                    // widget width in pixels
+    bool sortCpu;
+    int ticks;
+    double sysCpu;
+    long lastStamp, sysIdle, sysTotal;
+    Dictionary<int, long> prevCpu = new Dictionary<int, long>(), curCpu = new Dictionary<int, long>();
     NotifyIcon tray; Icon trayIcon; bool startHidden;
     bool hoverPin;
 
@@ -154,7 +162,7 @@ class Widget : Form
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
 
         using (Graphics g = CreateGraphics()) s = g.DpiX / 96f;
-        pad = S(12); rowH = S(26); headH = S(90); footH = S(32); iconSz = S(16); btnSz = S(20);
+        pad = S(12); rowH = S(26); headH = S(108); W = S(310); footH = S(32); iconSz = S(16); btnSz = S(20);
         fName = new Font("Segoe UI", 9f);
         fSmall = new Font("Segoe UI", 8f);
         fHead = new Font("Segoe UI Semibold", 10f);
@@ -197,8 +205,10 @@ class Widget : Form
         timer.Tick += delegate
         {
             if (Visible) { Sample(); FitHeight(); Invalidate(); }
-            else Native.GlobalMemoryStatusEx(ref mem); // hidden: only keep the tray tooltip fresh
+            else { Native.GlobalMemoryStatusEx(ref mem); SampleSysCpu(); } // hidden: only keep the tray tooltip fresh
             UpdateTrayText();
+            // every ~minute: clear short-lived garbage and give the pages back to Windows
+            if (++ticks * interval >= 60000) { ticks = 0; Trim(); }
         };
         CreateTray();
         timer.Start();
@@ -235,6 +245,15 @@ class Widget : Form
     void Sample()
     {
         Native.GlobalMemoryStatusEx(ref mem);
+        SampleSysCpu();
+
+        // elapsed time since the last CPU sample, in 100 ns units
+        long now = Stopwatch.GetTimestamp();
+        double elapsed = lastStamp == 0 ? 0 : (now - lastStamp) * 1e7 / Stopwatch.Frequency;
+        // extra refreshes (search, end task) come too soon to measure CPU well: keep the last values
+        bool cpuFresh = lastStamp == 0 || elapsed >= 8e6;
+        if (cpuFresh) { lastStamp = now; curCpu.Clear(); }
+        double cpuScale = elapsed > 0 ? 100.0 / (elapsed * Environment.ProcessorCount) : 0;
 
         int ret, st;
         while ((st = Native.NtQuerySystemInformation(5, buf, bufLen, out ret)) == unchecked((int)0xC0000004))
@@ -245,7 +264,7 @@ class Widget : Form
         }
         if (st != 0) return;
 
-        foreach (Entry en in map.Values) { en.Bytes = 0; en.Count = 0; }
+        foreach (Entry en in map.Values) { en.Bytes = 0; en.Count = 0; if (cpuFresh) en.Cpu = 0; }
 
         // SYSTEM_PROCESS_INFORMATION (x64 layout)
         long off = 0;
@@ -257,6 +276,12 @@ class Widget : Form
             IntPtr nameBuf = Marshal.ReadIntPtr(p, 64);     // ImageName.Buffer
             int pid = (int)Marshal.ReadInt64(p, 80);        // UniqueProcessId
             int sess = Marshal.ReadInt32(p, 100);           // SessionId
+            long cpuT = 0, prevT;
+            if (cpuFresh)
+            {
+                cpuT = Marshal.ReadInt64(p, 40) + Marshal.ReadInt64(p, 48); // UserTime + KernelTime
+                curCpu[pid] = cpuT;
+            }
 
             if (pid == myPid) selfBytes = priv;
             else if (nameLen > 0 && sess == mySession)
@@ -265,12 +290,15 @@ class Widget : Form
                 Entry en;
                 if (!map.TryGetValue(name, out en)) { en = new Entry(); en.Key = name; map[name] = en; }
                 en.Bytes += priv; en.Count++; en.Pid = pid; en.Idle = 0;
+                if (cpuFresh && cpuScale > 0 && prevCpu.TryGetValue(pid, out prevT) && cpuT >= prevT)
+                    en.Cpu += (cpuT - prevT) * cpuScale;
             }
 
             int next = Marshal.ReadInt32(p, 0);
             if (next == 0) break;
             off += next;
         }
+        if (cpuFresh) { Dictionary<int, long> t = prevCpu; prevCpu = curCpu; curCpu = t; }
 
         top.Clear();
         string q = search == null ? "" : search.Text.Trim();
@@ -286,7 +314,10 @@ class Widget : Form
         }
         foreach (string k in stale) { Entry en = map[k]; if (en.Icon != null) en.Icon.Dispose(); map.Remove(k); }
 
-        top.Sort(delegate (Entry a, Entry b) { return b.Bytes.CompareTo(a.Bytes); });
+        if (sortCpu)
+            top.Sort(delegate (Entry a, Entry b) { int c = b.Cpu.CompareTo(a.Cpu); return c != 0 ? c : b.Bytes.CompareTo(a.Bytes); });
+        else
+            top.Sort(delegate (Entry a, Entry b) { return b.Bytes.CompareTo(a.Bytes); });
         if (top.Count > maxRows) top.RemoveRange(maxRows, top.Count - maxRows);
         foreach (Entry en in top) if (!en.Resolved) Resolve(en);
 
@@ -294,6 +325,24 @@ class Widget : Form
         if (status != null && DateTime.Now > statusUntil) status = null;
         if (cleanArmed && DateTime.Now > cleanUntil) cleanArmed = false;
     }
+
+    // overall CPU %: busy share of (kernel + user) time since the last call
+    void SampleSysCpu()
+    {
+        long idle, kernel, user;
+        if (!Native.GetSystemTimes(out idle, out kernel, out user)) return;
+        long total = kernel + user; // kernel time includes idle time
+        long dIdle = idle - sysIdle, dTotal = total - sysTotal;
+        if (sysTotal != 0 && dTotal > 0) sysCpu = Math.Max(0, Math.Min(100, 100.0 * (dTotal - dIdle) / dTotal));
+        sysIdle = idle; sysTotal = total;
+    }
+
+    static string FmtCpu(double c) { return c < 9.95 ? c.ToString("0.0") + "%" : c.ToString("0") + "%"; }
+
+    // column positions (for a row whose End button is not armed)
+    int MemRight0() { return W - pad - btnSz - S(8); }
+    Rectangle RamHeadRect() { return new Rectangle(MemRight0() - S(62), S(86), S(62), S(18)); }
+    Rectangle CpuHeadRect() { return new Rectangle(MemRight0() - S(62) - S(4) - S(44), S(86), S(44), S(18)); }
 
     void Resolve(Entry en)
     {
@@ -330,7 +379,7 @@ class Widget : Form
     void FitHeight()
     {
         int h = headH + Math.Max(top.Count, 1) * rowH + footH;
-        if (ClientSize.Height != h || ClientSize.Width != S(290)) ClientSize = new Size(S(290), h);
+        if (ClientSize.Height != h || ClientSize.Width != W) ClientSize = new Size(W, h);
     }
 
     // ------------------------------------------------------------------ paint
@@ -377,7 +426,7 @@ class Widget : Form
         double total = mem.ullTotalPhys / 1073741824.0, used = (mem.ullTotalPhys - mem.ullAvailPhys) / 1073741824.0;
         Rectangle hr = new Rectangle(pad, S(8), w - 2 * pad, S(22));
         TextRenderer.DrawText(g, "RAM", fHead, hr, Fg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-        TextRenderer.DrawText(g, string.Format("{0:0.0} / {1:0.0} GB   {2}%", used, total, mem.dwMemoryLoad), fSmall,
+        TextRenderer.DrawText(g, string.Format("{0:0.0} / {1:0.0} GB  {2}%    CPU {3:0}%", used, total, mem.dwMemoryLoad, sysCpu), fSmall,
             new Rectangle(pad, S(8), PinRect().Left - S(8) - pad, S(22)), Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         Rectangle bar = new Rectangle(pad, S(34), w - 2 * pad, S(6));
         RoundFill(g, BTrack, bar, S(3));
@@ -396,6 +445,12 @@ class Widget : Form
         TextRenderer.DrawText(g, "\uE721", fIcon, new Rectangle(sr.X + S(6), sr.Y, S(18), sr.Height), Dim,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
+        // column headings (click CPU / RAM to sort)
+        TextFormatFlags hf = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
+        TextRenderer.DrawText(g, "App", fSmall, new Rectangle(pad, S(86), S(60), S(18)), Faint, hf | TextFormatFlags.Left);
+        TextRenderer.DrawText(g, sortCpu ? "CPU \u25BC" : "CPU", fSmall, CpuHeadRect(), sortCpu ? Fg : Faint, hf | TextFormatFlags.Right);
+        TextRenderer.DrawText(g, sortCpu ? "RAM" : "RAM \u25BC", fSmall, RamHeadRect(), sortCpu ? Faint : Fg, hf | TextFormatFlags.Right);
+
         if (top.Count == 0 && search.Text.Trim().Length > 0)
             TextRenderer.DrawText(g, "No running app matches", fName, new Rectangle(pad, headH, w - 2 * pad, rowH), Dim,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
@@ -406,6 +461,7 @@ class Widget : Form
 
         // rows
         long maxB = top.Count > 0 ? Math.Max(1, top[0].Bytes) : 1;
+        double maxC = top.Count > 0 ? Math.Max(0.1, top[0].Cpu) : 1;
         int nameX = pad + iconSz + S(8);
         for (int i = 0; i < top.Count; i++)
         {
@@ -423,12 +479,17 @@ class Widget : Form
             TextRenderer.DrawText(g, Fmt(en.Bytes), fName, new Rectangle(memRight - memW, y, memW, rowH), mc,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
+            int cpuW = S(44), cpuRight = memRight - memW - S(4);
+            Color cc = en.Cpu >= 50 ? Hot : en.Cpu >= 20 ? Warm : sortCpu ? Fg : Dim;
+            TextRenderer.DrawText(g, FmtCpu(en.Cpu), fName, new Rectangle(cpuRight - cpuW, y, cpuW, rowH), cc,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
             string nm = en.Count > 1 ? en.Display + "  (" + en.Count + ")" : en.Display;
-            TextRenderer.DrawText(g, nm, fName, new Rectangle(nameX, y, memRight - memW - S(6) - nameX, rowH), Fg,
+            TextRenderer.DrawText(g, nm, fName, new Rectangle(nameX, y, cpuRight - cpuW - S(6) - nameX, rowH), Fg,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
 
             // usage bar relative to the biggest app
-            int bw = (int)((memRight - nameX) * (double)en.Bytes / maxB);
+            int bw = (int)((memRight - nameX) * (sortCpu ? Math.Min(1.0, en.Cpu / maxC) : (double)en.Bytes / maxB));
             g.FillRectangle(BRowBar, nameX, y + rowH - S(3), Math.Max(bw, 1), Math.Max(S(2), 1));
 
             // end-task button
@@ -462,8 +523,8 @@ class Widget : Form
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
     }
 
-    Rectangle PinRect() { return new Rectangle(S(290) - pad - S(22), S(8), S(22), S(22)); }
-    Rectangle SearchRect() { return new Rectangle(pad, S(50), S(290) - 2 * pad, S(28)); }
+    Rectangle PinRect() { return new Rectangle(W - pad - S(22), S(8), S(22), S(22)); }
+    Rectangle SearchRect() { return new Rectangle(pad, S(50), W - 2 * pad, S(28)); }
 
     void TogglePin() { onTop = !onTop; TopMost = onTop; SaveSettings(); Invalidate(); }
 
@@ -521,7 +582,7 @@ class Widget : Form
     {
         if (tray == null) return;
         double total = mem.ullTotalPhys / 1073741824.0, used = (mem.ullTotalPhys - mem.ullAvailPhys) / 1073741824.0;
-        tray.Text = string.Format("RAM {0}%  ({1:0.0} / {2:0.0} GB)", mem.dwMemoryLoad, used, total);
+        tray.Text = string.Format("RAM {0}%  ({1:0.0} / {2:0.0} GB)   CPU {3:0}%", mem.dwMemoryLoad, used, total, sysCpu);
     }
 
     void ToggleVisible()
@@ -590,6 +651,12 @@ class Widget : Form
         if (e.Button != MouseButtons.Left) return;
 
         if (PinRect().Contains(e.Location)) { TogglePin(); return; }
+        if (CpuHeadRect().Contains(e.Location) || RamHeadRect().Contains(e.Location))
+        {
+            bool cpu = CpuHeadRect().Contains(e.Location);
+            if (cpu != sortCpu) { sortCpu = cpu; SaveSettings(); Sample(); FitHeight(); Invalidate(); }
+            return;
+        }
         if (SearchRect().Contains(e.Location)) { search.Focus(); return; }
         if (CleanRect().Contains(e.Location))
         {
@@ -878,17 +945,23 @@ class Widget : Form
                 y = (int)k.GetValue("Y", int.MinValue);
                 onTop = (int)k.GetValue("OnTop", 0) == 1;
                 startHidden = (int)k.GetValue("Hidden", 0) == 1;
+                sortCpu = (int)k.GetValue("SortCpu", 0) == 1;
                 maxRows = Math.Max(5, Math.Min(15, (int)k.GetValue("Rows", 12)));
                 interval = Math.Max(1000, (int)k.GetValue("Interval", 3000));
             }
         }
         bool visible = false;
         foreach (Screen sc in Screen.AllScreens)
-            if (sc.WorkingArea.Contains(x + S(40), y + S(20))) visible = true;
+            if (sc.WorkingArea.Contains(x + S(40), y + S(20)))
+            {
+                visible = true;
+                // keep the whole width on that screen (the widget may have grown since last run)
+                if (x + W > sc.WorkingArea.Right) x = sc.WorkingArea.Right - W;
+            }
         if (!visible)
         {
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            x = wa.Right - S(290) - S(24); y = wa.Top + S(24);
+            x = wa.Right - W - S(24); y = wa.Top + S(24);
         }
         Location = new Point(x, y);
     }
@@ -900,6 +973,7 @@ class Widget : Form
             k.SetValue("X", Left); k.SetValue("Y", Top);
             k.SetValue("OnTop", onTop ? 1 : 0);
             k.SetValue("Hidden", Visible ? 0 : 1);
+            k.SetValue("SortCpu", sortCpu ? 1 : 0);
             k.SetValue("Rows", maxRows); k.SetValue("Interval", interval);
         }
     }
