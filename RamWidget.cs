@@ -36,6 +36,7 @@ static class Native
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool ReleaseCapture();
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
     [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
     [DllImport("kernel32.dll")] public static extern bool K32EmptyWorkingSet(IntPtr h);
     public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
@@ -91,6 +92,8 @@ class Widget : Form
     static readonly Color Fg = Color.FromArgb(235, 236, 240);
     static readonly Color Dim = Color.FromArgb(140, 144, 156);
     static readonly Color Faint = Color.FromArgb(85, 88, 98);
+    static readonly Color SearchBg = Color.FromArgb(44, 46, 55);
+    static readonly SolidBrush BSearch = new SolidBrush(Color.FromArgb(44, 46, 55));
     static readonly Color Hot = Color.FromArgb(255, 122, 122);
     static readonly Color Warm = Color.FromArgb(255, 193, 77);
     static readonly SolidBrush BHover = new SolidBrush(Color.FromArgb(40, 42, 50));
@@ -114,7 +117,9 @@ class Widget : Form
 
     float s;
     int pad, rowH, headH, footH, iconSz, btnSz;
-    Font fName, fSmall, fHead, fBtn;
+    Font fName, fSmall, fHead, fBtn, fIcon;
+    TextBox search;
+    bool hoverPin;
 
     int maxRows = 12, interval = 3000;
     bool onTop;
@@ -148,11 +153,30 @@ class Widget : Form
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
 
         using (Graphics g = CreateGraphics()) s = g.DpiX / 96f;
-        pad = S(12); rowH = S(26); headH = S(54); footH = S(32); iconSz = S(16); btnSz = S(20);
+        pad = S(12); rowH = S(26); headH = S(90); footH = S(32); iconSz = S(16); btnSz = S(20);
         fName = new Font("Segoe UI", 9f);
         fSmall = new Font("Segoe UI", 8f);
         fHead = new Font("Segoe UI Semibold", 10f);
         fBtn = new Font("Segoe UI", 10f);
+        fIcon = new Font("Segoe Fluent Icons", 10f);
+        if (fIcon.Name != "Segoe Fluent Icons") { fIcon.Dispose(); fIcon = new Font("Segoe MDL2 Assets", 10f); }
+
+        // search box (the only child control)
+        search = new TextBox();
+        search.BorderStyle = BorderStyle.None;
+        search.BackColor = SearchBg;
+        search.ForeColor = Fg;
+        search.Font = fName;
+        Rectangle sr = SearchRect();
+        int sx = sr.X + S(28);
+        search.SetBounds(sx, sr.Y + (sr.Height - search.PreferredHeight) / 2, sr.Right - S(8) - sx, search.PreferredHeight);
+        search.TextChanged += delegate { hover = -1; Sample(); FitHeight(); Invalidate(); BeginInvoke((MethodInvoker)Trim); };
+        search.KeyDown += delegate (object o, KeyEventArgs ke)
+        {
+            if (ke.KeyCode == Keys.Enter) { ke.SuppressKeyPress = true; if (top.Count > 0) OpenApp(top[0]); }
+            else if (ke.KeyCode == Keys.Escape) { ke.SuppressKeyPress = true; search.Text = ""; ActiveControl = null; }
+        };
+        Controls.Add(search);
 
         using (Icon ic = new Icon(SystemIcons.Application, iconSz, iconSz))
             defIcon = new Bitmap(ic.ToBitmap(), iconSz, iconSz);
@@ -188,6 +212,8 @@ class Widget : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        ActiveControl = null;
+        Native.SendMessage(search.Handle, 0x1501 /* EM_SETCUEBANNER */, (IntPtr)1, "Search running apps");
         BeginInvoke((MethodInvoker)Trim);
     }
 
@@ -240,11 +266,16 @@ class Widget : Form
         }
 
         top.Clear();
+        string q = search == null ? "" : search.Text.Trim();
         stale.Clear();
         foreach (Entry en in map.Values)
         {
             if (en.Count == 0) { if (++en.Idle > 20) stale.Add(en.Key); continue; }
-            if (!Hidden.Contains(en.Key)) top.Add(en);
+            if (Hidden.Contains(en.Key)) continue;
+            if (q.Length == 0) { top.Add(en); continue; }
+            if (!en.Resolved) Resolve(en); // names/icons are cached, so this happens once per app
+            if (en.Key.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                en.Display.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) top.Add(en);
         }
         foreach (string k in stale) { Entry en = map[k]; if (en.Icon != null) en.Icon.Dispose(); map.Remove(k); }
 
@@ -339,12 +370,29 @@ class Widget : Form
         double total = mem.ullTotalPhys / 1073741824.0, used = (mem.ullTotalPhys - mem.ullAvailPhys) / 1073741824.0;
         Rectangle hr = new Rectangle(pad, S(8), w - 2 * pad, S(22));
         TextRenderer.DrawText(g, "RAM", fHead, hr, Fg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-        TextRenderer.DrawText(g, string.Format("{0:0.0} / {1:0.0} GB   {2}%", used, total, mem.dwMemoryLoad), fSmall, hr,
-            Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        TextRenderer.DrawText(g, string.Format("{0:0.0} / {1:0.0} GB   {2}%", used, total, mem.dwMemoryLoad), fSmall,
+            new Rectangle(pad, S(8), PinRect().Left - S(8) - pad, S(22)), Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         Rectangle bar = new Rectangle(pad, S(34), w - 2 * pad, S(6));
         RoundFill(g, BTrack, bar, S(3));
         Brush lb = mem.dwMemoryLoad >= 85 ? BRed : mem.dwMemoryLoad >= 70 ? BAmber : BBlue;
         RoundFill(g, lb, new Rectangle(bar.X, bar.Y, (int)(bar.Width * mem.dwMemoryLoad / 100.0), bar.Height), S(3));
+
+        // pin (always on top) toggle
+        Rectangle pr = PinRect();
+        if (onTop || hoverPin) RoundFill(g, onTop ? BBlue : BBtn, pr, S(4));
+        TextRenderer.DrawText(g, onTop ? "\uE840" : "\uE718", fIcon, pr, onTop || hoverPin ? Color.White : Dim,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+        // search box background + magnifier
+        Rectangle sr = SearchRect();
+        RoundFill(g, BSearch, sr, S(5));
+        TextRenderer.DrawText(g, "\uE721", fIcon, new Rectangle(sr.X + S(6), sr.Y, S(18), sr.Height), Dim,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+        if (top.Count == 0 && search.Text.Trim().Length > 0)
+            TextRenderer.DrawText(g, "No running app matches", fName, new Rectangle(pad, headH, w - 2 * pad, rowH), Dim,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
         g.SmoothingMode = SmoothingMode.None;
         g.DrawLine(PLine, 0, headH - S(4), w, headH - S(4));
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -385,7 +433,7 @@ class Widget : Form
             else
             {
                 if (i == hover) RoundFill(g, hoverBtn ? BRed : BBtn, br, S(4));
-                TextRenderer.DrawText(g, "×", fBtn, br, i == hover ? Color.White : Faint,
+                TextRenderer.DrawText(g, "\u00D7", fBtn, br, i == hover ? Color.White : Faint,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             }
         }
@@ -406,6 +454,11 @@ class Widget : Form
         TextRenderer.DrawText(g, ct, fSmall, cr, cleaning ? Dim : Color.White,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
     }
+
+    Rectangle PinRect() { return new Rectangle(S(290) - pad - S(22), S(8), S(22), S(22)); }
+    Rectangle SearchRect() { return new Rectangle(pad, S(50), S(290) - 2 * pad, S(28)); }
+
+    void TogglePin() { onTop = !onTop; TopMost = onTop; SaveSettings(); Invalidate(); }
 
     Rectangle CleanRect()
     {
@@ -428,6 +481,7 @@ class Widget : Form
         int r = RowAt(e.Location);
         bool hb = r >= 0 && BtnRect(r).Contains(e.Location);
         bool hc = CleanRect().Contains(e.Location);
+        bool hp = PinRect().Contains(e.Location);
         if (pressed && e.Button == MouseButtons.Left &&
             (Math.Abs(e.X - pressAt.X) > SystemInformation.DragSize.Width || Math.Abs(e.Y - pressAt.Y) > SystemInformation.DragSize.Height))
         {
@@ -436,13 +490,13 @@ class Widget : Form
             Native.SendMessage(Handle, 0xA1 /* WM_NCLBUTTONDOWN */, (IntPtr)2 /* HTCAPTION */, IntPtr.Zero);
             return;
         }
-        if (r != hover || hb != hoverBtn || hc != hoverClean) { hover = r; hoverBtn = hb; hoverClean = hc; Invalidate(); }
+        if (r != hover || hb != hoverBtn || hc != hoverClean || hp != hoverPin) { hover = r; hoverBtn = hb; hoverClean = hc; hoverPin = hp; Invalidate(); }
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (hover != -1 || hoverClean) { hover = -1; hoverBtn = false; hoverClean = false; Invalidate(); }
+        if (hover != -1 || hoverClean || hoverPin) { hover = -1; hoverBtn = false; hoverClean = false; hoverPin = false; Invalidate(); }
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -451,6 +505,8 @@ class Widget : Form
         if (e.Button == MouseButtons.Right) { ShowMenu(e.Location); return; }
         if (e.Button != MouseButtons.Left) return;
 
+        if (PinRect().Contains(e.Location)) { TogglePin(); return; }
+        if (SearchRect().Contains(e.Location)) { search.Focus(); return; }
         if (CleanRect().Contains(e.Location))
         {
             if (cleaning) return;
@@ -628,7 +684,7 @@ class Widget : Form
         Thread.Sleep(600);
         Native.GlobalMemoryStatusEx(ref m);
         long freed = Math.Max(0, (long)m.ullAvailPhys - before);
-        return "RAM +" + Fmt(freed) + "  ·  " + files + " temp files, " + Fmt(bytes);
+        return "RAM +" + Fmt(freed) + "  \u00B7  " + files + " temp files, " + Fmt(bytes);
     }
 
     static void CleanDir(DirectoryInfo dir, DateTime cutoff, bool removeIfEmpty, ref long bytes, ref int files)
@@ -665,7 +721,7 @@ class Widget : Form
 
         ToolStripMenuItem itTop = new ToolStripMenuItem("Always on top");
         itTop.Checked = onTop;
-        itTop.Click += delegate { onTop = !onTop; TopMost = onTop; SaveSettings(); };
+        itTop.Click += delegate { TogglePin(); };
         m.Items.Add(itTop);
 
         ToolStripMenuItem itRows = new ToolStripMenuItem("Apps to show");

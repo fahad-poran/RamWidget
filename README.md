@@ -20,6 +20,8 @@ Or download `RamWidget.exe` from [Releases](https://github.com/fahad-poran/RamWi
 
 ## Use
 
+- **Search box** → type part of an app's name to find any running app (not just the top ones). **Enter** opens the first match, **Esc** clears.
+- **Pin icon** (top-right) → keeps the widget on top of all other windows; click again to unpin.
 - **Double-click** an app's icon or name → brings its window to the front (restores it if minimized). If it has no window (e.g. hidden in the tray) it is launched again, which shows most tray apps. Console programs are never re-launched.
 - **×** next to an app → turns into **End?** → click again within 3 s to end the app (all of its processes).
 - **Clean Cache** → **Sure? Click** → click again to:
