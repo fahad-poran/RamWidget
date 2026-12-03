@@ -1,0 +1,693 @@
+// RamWidget - a tiny desktop widget that lists the apps using the most RAM
+// and lets you end them with one click (click X, then "End?" to confirm).
+//
+// Designed to be as light as possible:
+//  * reads all process memory with ONE kernel call (NtQuerySystemInformation)
+//    into a reused buffer - no Process objects, no WMI, no perf counters
+//  * shows "private working set" - the same number Task Manager shows
+//  * one owner-drawn window, no child controls; menu is created only on right-click
+//  * icons / names are looked up once per app and cached
+//
+// Build: run build.ps1 (uses the C# compiler that ships with Windows).
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+static class Native
+{
+    [DllImport("ntdll.dll")] public static extern int NtQuerySystemInformation(int cls, IntPtr buf, int len, out int retLen);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder sb, ref int size);
+    [DllImport("kernel32.dll")] public static extern bool SetProcessWorkingSetSize(IntPtr h, IntPtr min, IntPtr max);
+    [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] public static extern int GetCurrentProcessId();
+    [DllImport("kernel32.dll")] public static extern bool ProcessIdToSessionId(int pid, out int session);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
+    [DllImport("kernel32.dll")] public static extern bool K32EmptyWorkingSet(IntPtr h);
+    [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MEMSTAT
+    {
+        public uint dwLength, dwMemoryLoad;
+        public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile,
+                     ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual;
+    }
+    [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx(ref MEMSTAT m);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct SHFILEINFO
+    {
+        public IntPtr hIcon; public int iIcon; public uint attr;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string type;
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr SHGetFileInfo(string path, uint attr, ref SHFILEINFO sfi, uint size, uint flags);
+}
+
+class Entry
+{
+    public string Key;        // e.g. "chrome.exe"
+    public string Display;    // e.g. "Google Chrome"
+    public Bitmap Icon;
+    public long Bytes;        // summed private working set of all its processes
+    public int Count;         // number of processes
+    public int Pid;           // one pid, used to find the exe path
+    public bool Resolved;
+    public int Idle;          // ticks since last seen
+}
+
+class Widget : Form
+{
+    // ---- look ----
+    static readonly Color Bg = Color.FromArgb(28, 29, 35);
+    static readonly Color Fg = Color.FromArgb(235, 236, 240);
+    static readonly Color Dim = Color.FromArgb(140, 144, 156);
+    static readonly Color Faint = Color.FromArgb(85, 88, 98);
+    static readonly Color Hot = Color.FromArgb(255, 122, 122);
+    static readonly Color Warm = Color.FromArgb(255, 193, 77);
+    static readonly SolidBrush BHover = new SolidBrush(Color.FromArgb(40, 42, 50));
+    static readonly SolidBrush BTrack = new SolidBrush(Color.FromArgb(50, 52, 62));
+    static readonly SolidBrush BBlue = new SolidBrush(Color.FromArgb(76, 141, 246));
+    static readonly SolidBrush BAmber = new SolidBrush(Color.FromArgb(245, 166, 35));
+    static readonly SolidBrush BRed = new SolidBrush(Color.FromArgb(229, 72, 77));
+    static readonly SolidBrush BRowBar = new SolidBrush(Color.FromArgb(110, 76, 141, 246));
+    static readonly SolidBrush BBtn = new SolidBrush(Color.FromArgb(58, 60, 70));
+    static readonly Pen PLine = new Pen(Color.FromArgb(45, 47, 56));
+
+    // processes that are part of Windows itself - never shown
+    static readonly HashSet<string> Hidden = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "System", "Idle", "Registry", "Memory Compression", "Secure System", "smss.exe", "csrss.exe",
+        "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "LsaIso.exe", "svchost.exe",
+        "dwm.exe", "fontdrvhost.exe", "sihost.exe", "conhost.exe"
+    };
+
+    const string RegPath = @"Software\RamWidget";
+    const string RunPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    float s;
+    int pad, rowH, headH, footH, iconSz, btnSz;
+    Font fName, fSmall, fHead, fBtn;
+
+    int maxRows = 12, interval = 3000;
+    bool onTop;
+
+    readonly Dictionary<string, Entry> map = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+    readonly List<Entry> top = new List<Entry>(16);
+    readonly List<string> stale = new List<string>();
+    IntPtr buf; int bufLen = 1 << 19;
+    int myPid, mySession; long selfBytes;
+    Native.MEMSTAT mem;
+    System.Windows.Forms.Timer timer;
+    Bitmap defIcon;
+
+    int hover = -1; bool hoverBtn;
+    string armedKey; DateTime armedUntil;
+    string status; DateTime statusUntil;
+    bool hoverClean, cleanArmed, cleaning; DateTime cleanUntil;
+
+    int S(int v) { return (int)Math.Round(v * s); }
+
+    public Widget()
+    {
+        Text = "RAM Widget";
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        BackColor = Bg;
+        Opacity = 0.95;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+
+        using (Graphics g = CreateGraphics()) s = g.DpiX / 96f;
+        pad = S(12); rowH = S(26); headH = S(54); footH = S(32); iconSz = S(16); btnSz = S(20);
+        fName = new Font("Segoe UI", 9f);
+        fSmall = new Font("Segoe UI", 8f);
+        fHead = new Font("Segoe UI Semibold", 10f);
+        fBtn = new Font("Segoe UI", 10f);
+
+        using (Icon ic = new Icon(SystemIcons.Application, iconSz, iconSz))
+            defIcon = new Bitmap(ic.ToBitmap(), iconSz, iconSz);
+
+        myPid = Native.GetCurrentProcessId();
+        Native.ProcessIdToSessionId(myPid, out mySession);
+        buf = Marshal.AllocHGlobal(bufLen);
+        mem.dwLength = (uint)Marshal.SizeOf(typeof(Native.MEMSTAT));
+
+        LoadSettings();
+        TopMost = onTop;
+        Sample();
+        FitHeight();
+
+        timer = new System.Windows.Forms.Timer();
+        timer.Interval = interval;
+        timer.Tick += delegate { Sample(); FitHeight(); Invalidate(); };
+        timer.Start();
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80; /* WS_EX_TOOLWINDOW: no Alt+Tab */ return cp; }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int round = 2; // Windows 11 rounded corners
+        try { Native.DwmSetWindowAttribute(Handle, 33, ref round, 4); } catch { }
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        BeginInvoke((MethodInvoker)Trim);
+    }
+
+    // Give back start-up memory to Windows (loading WinForms touches a lot of pages once).
+    static void Trim()
+    {
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+        Native.SetProcessWorkingSetSize(Native.GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1));
+    }
+
+    // ------------------------------------------------------------------ data
+    void Sample()
+    {
+        Native.GlobalMemoryStatusEx(ref mem);
+
+        int ret, st;
+        while ((st = Native.NtQuerySystemInformation(5, buf, bufLen, out ret)) == unchecked((int)0xC0000004))
+        {
+            Marshal.FreeHGlobal(buf);
+            bufLen = Math.Max(ret + 65536, bufLen * 2);
+            buf = Marshal.AllocHGlobal(bufLen);
+        }
+        if (st != 0) return;
+
+        foreach (Entry en in map.Values) { en.Bytes = 0; en.Count = 0; }
+
+        // SYSTEM_PROCESS_INFORMATION (x64 layout)
+        long off = 0;
+        while (true)
+        {
+            IntPtr p = new IntPtr(buf.ToInt64() + off);
+            long priv = Marshal.ReadInt64(p, 8);           // WorkingSetPrivateSize
+            int nameLen = (ushort)Marshal.ReadInt16(p, 56); // ImageName.Length (bytes)
+            IntPtr nameBuf = Marshal.ReadIntPtr(p, 64);     // ImageName.Buffer
+            int pid = (int)Marshal.ReadInt64(p, 80);        // UniqueProcessId
+            int sess = Marshal.ReadInt32(p, 100);           // SessionId
+
+            if (pid == myPid) selfBytes = priv;
+            else if (nameLen > 0 && sess == mySession)
+            {
+                string name = Marshal.PtrToStringUni(nameBuf, nameLen / 2);
+                Entry en;
+                if (!map.TryGetValue(name, out en)) { en = new Entry(); en.Key = name; map[name] = en; }
+                en.Bytes += priv; en.Count++; en.Pid = pid; en.Idle = 0;
+            }
+
+            int next = Marshal.ReadInt32(p, 0);
+            if (next == 0) break;
+            off += next;
+        }
+
+        top.Clear();
+        stale.Clear();
+        foreach (Entry en in map.Values)
+        {
+            if (en.Count == 0) { if (++en.Idle > 20) stale.Add(en.Key); continue; }
+            if (!Hidden.Contains(en.Key)) top.Add(en);
+        }
+        foreach (string k in stale) { Entry en = map[k]; if (en.Icon != null) en.Icon.Dispose(); map.Remove(k); }
+
+        top.Sort(delegate (Entry a, Entry b) { return b.Bytes.CompareTo(a.Bytes); });
+        if (top.Count > maxRows) top.RemoveRange(maxRows, top.Count - maxRows);
+        foreach (Entry en in top) if (!en.Resolved) Resolve(en);
+
+        if (armedKey != null && DateTime.Now > armedUntil) armedKey = null;
+        if (status != null && DateTime.Now > statusUntil) status = null;
+        if (cleanArmed && DateTime.Now > cleanUntil) cleanArmed = false;
+    }
+
+    void Resolve(Entry en)
+    {
+        en.Resolved = true;
+        en.Display = en.Key.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? en.Key.Substring(0, en.Key.Length - 4) : en.Key;
+        if (en.Display.Length > 0) en.Display = char.ToUpper(en.Display[0]) + en.Display.Substring(1);
+
+        string path = null;
+        IntPtr h = Native.OpenProcess(0x1000 /* QUERY_LIMITED_INFORMATION */, false, en.Pid);
+        if (h != IntPtr.Zero)
+        {
+            StringBuilder sb = new StringBuilder(1024); int size = sb.Capacity;
+            if (Native.QueryFullProcessImageName(h, 0, sb, ref size)) path = sb.ToString();
+            Native.CloseHandle(h);
+        }
+        if (path == null) return;
+
+        try
+        {
+            string d = FileVersionInfo.GetVersionInfo(path).FileDescription;
+            if (!string.IsNullOrEmpty(d) && d.Trim().Length > 1) en.Display = d.Trim();
+        }
+        catch { }
+
+        Native.SHFILEINFO fi = new Native.SHFILEINFO();
+        if (Native.SHGetFileInfo(path, 0, ref fi, (uint)Marshal.SizeOf(fi), 0x100 | 0x1) != IntPtr.Zero && fi.hIcon != IntPtr.Zero)
+        {
+            using (Icon ic = Icon.FromHandle(fi.hIcon)) en.Icon = ic.ToBitmap();
+            Native.DestroyIcon(fi.hIcon);
+        }
+    }
+
+    void FitHeight()
+    {
+        int h = headH + Math.Max(top.Count, 1) * rowH + footH;
+        if (ClientSize.Height != h || ClientSize.Width != S(290)) ClientSize = new Size(S(290), h);
+    }
+
+    // ------------------------------------------------------------------ paint
+    static string Fmt(long b)
+    {
+        double mb = b / 1048576.0;
+        return mb >= 1024 ? (mb / 1024).ToString("0.0") + " GB" : mb.ToString("0") + " MB";
+    }
+
+    Rectangle BtnRect(int i)
+    {
+        bool armed = armedKey != null && top[i].Key == armedKey;
+        int bw = armed ? S(46) : btnSz;
+        int y = headH + i * rowH;
+        return new Rectangle(ClientSize.Width - pad - bw, y + (rowH - btnSz) / 2, bw, btnSz);
+    }
+
+    static void RoundFill(Graphics g, Brush b, Rectangle r, int rad)
+    {
+        if (r.Width <= 0) return;
+        rad = Math.Min(rad, Math.Min(r.Width, r.Height) / 2);
+        if (rad < 1) { g.FillRectangle(b, r); return; }
+        using (GraphicsPath gp = new GraphicsPath())
+        {
+            int d = rad * 2;
+            gp.AddArc(r.X, r.Y, d, d, 180, 90);
+            gp.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            gp.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            gp.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            gp.CloseFigure();
+            g.FillPath(b, gp);
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        int w = ClientSize.Width;
+        g.Clear(Bg);
+
+        // header: total RAM
+        double total = mem.ullTotalPhys / 1073741824.0, used = (mem.ullTotalPhys - mem.ullAvailPhys) / 1073741824.0;
+        Rectangle hr = new Rectangle(pad, S(8), w - 2 * pad, S(22));
+        TextRenderer.DrawText(g, "RAM", fHead, hr, Fg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        TextRenderer.DrawText(g, string.Format("{0:0.0} / {1:0.0} GB   {2}%", used, total, mem.dwMemoryLoad), fSmall, hr,
+            Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        Rectangle bar = new Rectangle(pad, S(34), w - 2 * pad, S(6));
+        RoundFill(g, BTrack, bar, S(3));
+        Brush lb = mem.dwMemoryLoad >= 85 ? BRed : mem.dwMemoryLoad >= 70 ? BAmber : BBlue;
+        RoundFill(g, lb, new Rectangle(bar.X, bar.Y, (int)(bar.Width * mem.dwMemoryLoad / 100.0), bar.Height), S(3));
+        g.SmoothingMode = SmoothingMode.None;
+        g.DrawLine(PLine, 0, headH - S(4), w, headH - S(4));
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        // rows
+        long maxB = top.Count > 0 ? Math.Max(1, top[0].Bytes) : 1;
+        int nameX = pad + iconSz + S(8);
+        for (int i = 0; i < top.Count; i++)
+        {
+            Entry en = top[i];
+            int y = headH + i * rowH;
+            if (i == hover) g.FillRectangle(BHover, 0, y, w, rowH);
+
+            g.DrawImage(en.Icon ?? defIcon, new Rectangle(pad, y + (rowH - iconSz) / 2, iconSz, iconSz));
+
+            Rectangle br = BtnRect(i);
+            bool armed = armedKey != null && en.Key == armedKey;
+            int memRight = br.Left - S(8);
+            int memW = S(62);
+            Color mc = en.Bytes >= 1073741824L ? Hot : en.Bytes >= 524288000L ? Warm : Fg;
+            TextRenderer.DrawText(g, Fmt(en.Bytes), fName, new Rectangle(memRight - memW, y, memW, rowH), mc,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            string nm = en.Count > 1 ? en.Display + "  (" + en.Count + ")" : en.Display;
+            TextRenderer.DrawText(g, nm, fName, new Rectangle(nameX, y, memRight - memW - S(6) - nameX, rowH), Fg,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+
+            // usage bar relative to the biggest app
+            int bw = (int)((memRight - nameX) * (double)en.Bytes / maxB);
+            g.FillRectangle(BRowBar, nameX, y + rowH - S(3), Math.Max(bw, 1), Math.Max(S(2), 1));
+
+            // end-task button
+            if (armed)
+            {
+                RoundFill(g, BRed, br, S(4));
+                TextRenderer.DrawText(g, "End?", fSmall, br, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+            else
+            {
+                if (i == hover) RoundFill(g, hoverBtn ? BRed : BBtn, br, S(4));
+                TextRenderer.DrawText(g, "×", fBtn, br, i == hover ? Color.White : Faint,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+        }
+
+        // footer
+        int fy = headH + Math.Max(top.Count, 1) * rowH;
+        g.SmoothingMode = SmoothingMode.None;
+        g.DrawLine(PLine, 0, fy, w, fy);
+        Rectangle cr = CleanRect();
+        Rectangle fr = new Rectangle(pad, fy, cr.Left - S(8) - pad, footH);
+        string left = status ?? ("widget uses " + Fmt(selfBytes));
+        TextRenderer.DrawText(g, left, fSmall, fr, status != null ? Warm : Faint,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        Brush cb = cleaning ? BBtn : cleanArmed ? BRed : hoverClean ? BBlue : BBtn;
+        RoundFill(g, cb, cr, S(4));
+        string ct = cleaning ? "Cleaning..." : cleanArmed ? "Sure? Click" : "Clean Cache";
+        TextRenderer.DrawText(g, ct, fSmall, cr, cleaning ? Dim : Color.White,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+    }
+
+    Rectangle CleanRect()
+    {
+        int fy = headH + Math.Max(top.Count, 1) * rowH;
+        int bw = S(92), bh = S(20);
+        return new Rectangle(ClientSize.Width - pad - bw, fy + (footH - bh) / 2, bw, bh);
+    }
+
+    // ------------------------------------------------------------------ mouse
+    int RowAt(Point p)
+    {
+        if (p.Y < headH) return -1;
+        int i = (p.Y - headH) / rowH;
+        return i < top.Count ? i : -1;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        int r = RowAt(e.Location);
+        bool hb = r >= 0 && BtnRect(r).Contains(e.Location);
+        bool hc = CleanRect().Contains(e.Location);
+        if (r != hover || hb != hoverBtn || hc != hoverClean) { hover = r; hoverBtn = hb; hoverClean = hc; Invalidate(); }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (hover != -1 || hoverClean) { hover = -1; hoverBtn = false; hoverClean = false; Invalidate(); }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button == MouseButtons.Right) { ShowMenu(e.Location); return; }
+        if (e.Button != MouseButtons.Left) return;
+
+        if (CleanRect().Contains(e.Location))
+        {
+            if (cleaning) return;
+            if (cleanArmed) StartClean();
+            else { cleanArmed = true; cleanUntil = DateTime.Now.AddSeconds(3); }
+            Invalidate();
+            return;
+        }
+        cleanArmed = false;
+        int r = RowAt(e.Location);
+        if (r >= 0 && BtnRect(r).Contains(e.Location))
+        {
+            Entry en = top[r];
+            if (armedKey == en.Key) { armedKey = null; EndApp(en); }
+            else { armedKey = en.Key; armedUntil = DateTime.Now.AddSeconds(3); }
+            Invalidate();
+            return;
+        }
+        if (armedKey != null) { armedKey = null; Invalidate(); }
+        // drag the widget from anywhere else
+        Native.ReleaseCapture();
+        Native.SendMessage(Handle, 0xA1 /* WM_NCLBUTTONDOWN */, (IntPtr)2 /* HTCAPTION */, IntPtr.Zero);
+    }
+
+    protected override void OnResizeEnd(EventArgs e) { base.OnResizeEnd(e); SaveSettings(); }
+
+    void EndApp(Entry en)
+    {
+        string name = en.Key.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? en.Key.Substring(0, en.Key.Length - 4) : en.Key;
+        int ok = 0, fail = 0;
+        foreach (Process p in Process.GetProcessesByName(name))
+        {
+            try { if (p.SessionId == mySession) { p.Kill(); ok++; } }
+            catch { fail++; }
+            finally { p.Dispose(); }
+        }
+        status = fail == 0 ? "Ended " + en.Display : ok + " ended, " + fail + " denied (needs admin)";
+        statusUntil = DateTime.Now.AddSeconds(5);
+        Thread.Sleep(150);
+        Sample(); FitHeight(); Invalidate();
+        BeginInvoke((MethodInvoker)Trim);
+    }
+
+    // ------------------------------------------------------------------ clean cache
+    void StartClean()
+    {
+        cleanArmed = false; cleaning = true; Invalidate();
+        Thread t = new Thread(delegate ()
+        {
+            string msg;
+            try { msg = DoClean(); } catch (Exception ex) { msg = "Clean failed: " + ex.Message; }
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    cleaning = false; status = msg; statusUntil = DateTime.Now.AddSeconds(10);
+                    Sample(); FitHeight(); Invalidate(); Trim();
+                });
+            }
+            catch { }
+        });
+        t.IsBackground = true;
+        t.Priority = ThreadPriority.BelowNormal;
+        t.Start();
+    }
+
+    // 1) asks every app to hand back RAM it is not actively using (EmptyWorkingSet)
+    // 2) deletes temp / crash-dump / web-cache files older than 24 hours that no app has open
+    static string DoClean()
+    {
+        Native.MEMSTAT m = new Native.MEMSTAT();
+        m.dwLength = (uint)Marshal.SizeOf(typeof(Native.MEMSTAT));
+        Native.GlobalMemoryStatusEx(ref m);
+        long before = (long)m.ullAvailPhys;
+
+        foreach (Process p in Process.GetProcesses())
+        {
+            try
+            {
+                IntPtr h = Native.OpenProcess(0x1000 | 0x0100 /* QUERY_LIMITED | SET_QUOTA */, false, p.Id);
+                if (h != IntPtr.Zero) { Native.K32EmptyWorkingSet(h); Native.CloseHandle(h); }
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+
+        long bytes = 0; int files = 0;
+        DateTime cutoff = DateTime.Now.AddHours(-24);
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string[] dirs = {
+            Path.GetTempPath(),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp"),
+            Path.Combine(local, "CrashDumps"),
+            Path.Combine(local, @"Microsoft\Windows\INetCache"),
+        };
+        HashSet<string> done = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string d in dirs)
+        {
+            string full;
+            try { full = Path.GetFullPath(d).TrimEnd('\\'); } catch { continue; }
+            if (full.Length <= 3 || !done.Add(full)) continue; // never touch a drive root
+            CleanDir(new DirectoryInfo(full), cutoff, false, ref bytes, ref files);
+        }
+
+        Thread.Sleep(600);
+        Native.GlobalMemoryStatusEx(ref m);
+        long freed = Math.Max(0, (long)m.ullAvailPhys - before);
+        return "RAM +" + Fmt(freed) + "  ·  " + files + " temp files, " + Fmt(bytes);
+    }
+
+    static void CleanDir(DirectoryInfo dir, DateTime cutoff, bool removeIfEmpty, ref long bytes, ref int files)
+    {
+        try
+        {
+            if (!dir.Exists) return;
+            foreach (FileInfo f in dir.GetFiles())
+            {
+                try
+                {
+                    if ((f.Attributes & (FileAttributes.ReadOnly | FileAttributes.System)) != 0) continue;
+                    if (f.LastWriteTime > cutoff || f.CreationTime > cutoff) continue;
+                    long len = f.Length;
+                    f.Delete();               // fails (and is skipped) if an app has it open
+                    bytes += len; files++;
+                }
+                catch { }
+            }
+            foreach (DirectoryInfo sub in dir.GetDirectories())
+            {
+                if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) continue; // never follow links
+                CleanDir(sub, cutoff, true, ref bytes, ref files);
+            }
+            if (removeIfEmpty && dir.CreationTime < cutoff && dir.GetFileSystemInfos().Length == 0) dir.Delete(false);
+        }
+        catch { }
+    }
+
+    // ------------------------------------------------------------------ menu & settings
+    void ShowMenu(Point at)
+    {
+        ContextMenuStrip m = new ContextMenuStrip();
+
+        ToolStripMenuItem itTop = new ToolStripMenuItem("Always on top");
+        itTop.Checked = onTop;
+        itTop.Click += delegate { onTop = !onTop; TopMost = onTop; SaveSettings(); };
+        m.Items.Add(itTop);
+
+        ToolStripMenuItem itRows = new ToolStripMenuItem("Apps to show");
+        foreach (int n in new int[] { 8, 10, 12, 15 })
+        {
+            int v = n;
+            ToolStripMenuItem it = new ToolStripMenuItem(v.ToString());
+            it.Checked = maxRows == v;
+            it.Click += delegate { maxRows = v; SaveSettings(); Sample(); FitHeight(); Invalidate(); };
+            itRows.DropDownItems.Add(it);
+        }
+        m.Items.Add(itRows);
+
+        ToolStripMenuItem itInt = new ToolStripMenuItem("Refresh every");
+        foreach (int n in new int[] { 2, 3, 5, 10 })
+        {
+            int v = n * 1000;
+            ToolStripMenuItem it = new ToolStripMenuItem(n + " seconds");
+            it.Checked = interval == v;
+            it.Click += delegate { interval = v; timer.Interval = v; SaveSettings(); };
+            itInt.DropDownItems.Add(it);
+        }
+        m.Items.Add(itInt);
+
+        ToolStripMenuItem itRun = new ToolStripMenuItem("Start with Windows");
+        itRun.Checked = IsAutoStart();
+        itRun.Click += delegate { SetAutoStart(!IsAutoStart()); };
+        m.Items.Add(itRun);
+
+        ToolStripMenuItem itTm = new ToolStripMenuItem("Open Task Manager");
+        itTm.Click += delegate { try { Process.Start("taskmgr.exe"); } catch { } };
+        m.Items.Add(itTm);
+
+        m.Items.Add(new ToolStripSeparator());
+        ToolStripMenuItem itExit = new ToolStripMenuItem("Close widget");
+        itExit.Click += delegate { Close(); };
+        m.Items.Add(itExit);
+
+        // free the menu as soon as it closes, so it costs no RAM while idle
+        m.Closed += delegate { BeginInvoke((MethodInvoker)delegate { m.Dispose(); Trim(); }); };
+        m.Show(this, at);
+    }
+
+    bool IsAutoStart()
+    {
+        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunPath))
+            return k != null && k.GetValue("RamWidget") != null;
+    }
+
+    void SetAutoStart(bool on)
+    {
+        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunPath))
+        {
+            if (on) k.SetValue("RamWidget", "\"" + Application.ExecutablePath + "\"");
+            else k.DeleteValue("RamWidget", false);
+        }
+    }
+
+    void LoadSettings()
+    {
+        int x = int.MinValue, y = int.MinValue;
+        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RegPath))
+        {
+            if (k != null)
+            {
+                x = (int)k.GetValue("X", int.MinValue);
+                y = (int)k.GetValue("Y", int.MinValue);
+                onTop = (int)k.GetValue("OnTop", 0) == 1;
+                maxRows = Math.Max(5, Math.Min(15, (int)k.GetValue("Rows", 12)));
+                interval = Math.Max(1000, (int)k.GetValue("Interval", 3000));
+            }
+        }
+        bool visible = false;
+        foreach (Screen sc in Screen.AllScreens)
+            if (sc.WorkingArea.Contains(x + S(40), y + S(20))) visible = true;
+        if (!visible)
+        {
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            x = wa.Right - S(290) - S(24); y = wa.Top + S(24);
+        }
+        Location = new Point(x, y);
+    }
+
+    void SaveSettings()
+    {
+        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RegPath))
+        {
+            k.SetValue("X", Left); k.SetValue("Y", Top);
+            k.SetValue("OnTop", onTop ? 1 : 0);
+            k.SetValue("Rows", maxRows); k.SetValue("Interval", interval);
+        }
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        SaveSettings();
+        timer.Stop();
+        Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
+        base.OnFormClosed(e);
+    }
+}
+
+static class Program
+{
+    [STAThread]
+    static void Main()
+    {
+        bool first;
+        using (Mutex mx = new Mutex(true, "RamWidget_SingleInstance", out first))
+        {
+            if (!first) return;
+            Native.SetProcessDPIAware();
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new Widget());
+        }
+    }
+}

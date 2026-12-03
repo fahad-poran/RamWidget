@@ -1,0 +1,51 @@
+# RAM Widget
+
+A tiny desktop widget for Windows 10/11 that lists the apps using the most RAM, with their icons, and lets you end any of them with one click. It uses only about **4–10 MB of RAM** itself.
+
+![screenshot](screenshot.png)
+
+## Install
+
+Open **PowerShell** and run:
+
+```powershell
+irm https://raw.githubusercontent.com/fahad-poran/RamWidget/main/install.ps1 | iex
+```
+
+This installs it to `%LOCALAPPDATA%\RamWidget`, adds it to the Start Menu, sets it to start with Windows and launches it. No admin rights are needed.
+
+Or download `RamWidget.exe` from [Releases](https://github.com/fahad-poran/RamWidget/releases/latest) and double-click it.
+
+> The exe is not code-signed, so Windows SmartScreen may say "Windows protected your PC". Click **More info → Run anyway**.
+
+## Use
+
+- **×** next to an app → turns into **End?** → click again within 3 s to end the app (all of its processes).
+- **Clean Cache** → **Sure? Click** → click again to:
+  - ask every running app to hand back RAM it is not actively using, and
+  - delete temp files older than 24 hours from `%TEMP%`, `C:\Windows\Temp`, `CrashDumps` and the Windows web cache. Files that are in use, read-only or newer than 24 hours are left alone.
+- Drag the widget anywhere; it remembers where you put it.
+- Right-click for options: Always on top, number of apps (8/10/12/15), refresh rate, Start with Windows, Open Task Manager, Close.
+
+Windows' own core processes (csrss, svchost, dwm, ...) are hidden so they can't be ended by mistake. Apps running as administrator can only be ended if the widget also runs as administrator.
+
+## Uninstall
+
+```powershell
+irm https://raw.githubusercontent.com/fahad-poran/RamWidget/main/uninstall.ps1 | iex
+```
+
+## Build from source
+
+Needs nothing but Windows (it uses the C# compiler that ships with .NET Framework 4):
+
+```powershell
+.\build.ps1
+```
+
+## Why it is so light
+
+- reads every process's memory with one `NtQuerySystemInformation` call into a reused buffer (no WMI, no perf counters)
+- shows *private working set*, the same number as Task Manager
+- one self-drawn window with no child controls; the right-click menu only exists while it is open
+- icons and names are looked up once per app and cached
