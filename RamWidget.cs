@@ -119,6 +119,7 @@ class Widget : Form
     int pad, rowH, headH, footH, iconSz, btnSz;
     Font fName, fSmall, fHead, fBtn, fIcon;
     TextBox search;
+    NotifyIcon tray; Icon trayIcon; bool startHidden;
     bool hoverPin;
 
     int maxRows = 12, interval = 3000;
@@ -193,7 +194,13 @@ class Widget : Form
 
         timer = new System.Windows.Forms.Timer();
         timer.Interval = interval;
-        timer.Tick += delegate { Sample(); FitHeight(); Invalidate(); };
+        timer.Tick += delegate
+        {
+            if (Visible) { Sample(); FitHeight(); Invalidate(); }
+            else Native.GlobalMemoryStatusEx(ref mem); // hidden: only keep the tray tooltip fresh
+            UpdateTrayText();
+        };
+        CreateTray();
         timer.Start();
     }
 
@@ -459,6 +466,83 @@ class Widget : Form
     Rectangle SearchRect() { return new Rectangle(pad, S(50), S(290) - 2 * pad, S(28)); }
 
     void TogglePin() { onTop = !onTop; TopMost = onTop; SaveSettings(); Invalidate(); }
+
+    // ------------------------------------------------------------------ system tray
+    void CreateTray()
+    {
+        int sz = SystemInformation.SmallIconSize.Width;
+        using (Bitmap b = new Bitmap(sz, sz))
+        {
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                RoundFill(g, BBlue, new Rectangle(0, 0, sz - 1, sz - 1), sz / 4);
+                // three white "memory bars" of different heights
+                int bw = Math.Max(2, sz / 6), gap = Math.Max(1, sz / 10), x = (sz - (3 * bw + 2 * gap)) / 2;
+                int[] hs = { sz * 4 / 10, sz * 6 / 10, sz * 3 / 10 };
+                for (int i = 0; i < 3; i++)
+                    g.FillRectangle(Brushes.White, x + i * (bw + gap), sz - sz / 5 - hs[i], bw, hs[i]);
+            }
+            trayIcon = Icon.FromHandle(b.GetHicon());
+        }
+        tray = new NotifyIcon();
+        tray.Icon = trayIcon;
+        tray.MouseClick += delegate (object o, MouseEventArgs me) { if (me.Button == MouseButtons.Left) ToggleVisible(); };
+        // build the menu only when it is needed
+        tray.MouseDown += delegate (object o, MouseEventArgs me) { if (me.Button == MouseButtons.Right) tray.ContextMenuStrip = BuildTrayMenu(); };
+        UpdateTrayText();
+        tray.Visible = true;
+    }
+
+    ContextMenuStrip BuildTrayMenu()
+    {
+        ContextMenuStrip m = new ContextMenuStrip();
+        ToolStripMenuItem show = new ToolStripMenuItem(Visible ? "Hide widget" : "Show widget");
+        show.Font = new Font(show.Font, FontStyle.Bold);
+        show.Click += delegate { ToggleVisible(); };
+        m.Items.Add(show);
+        ToolStripMenuItem pin = new ToolStripMenuItem("Always on top");
+        pin.Checked = onTop;
+        pin.Click += delegate { TogglePin(); };
+        m.Items.Add(pin);
+        m.Items.Add(new ToolStripSeparator());
+        ToolStripMenuItem exit = new ToolStripMenuItem("Exit");
+        exit.Click += delegate { Close(); };
+        m.Items.Add(exit);
+        m.Closed += delegate
+        {
+            BeginInvoke((MethodInvoker)delegate { if (tray != null) tray.ContextMenuStrip = null; m.Dispose(); Trim(); });
+        };
+        return m;
+    }
+
+    void UpdateTrayText()
+    {
+        if (tray == null) return;
+        double total = mem.ullTotalPhys / 1073741824.0, used = (mem.ullTotalPhys - mem.ullAvailPhys) / 1073741824.0;
+        tray.Text = string.Format("RAM {0}%  ({1:0.0} / {2:0.0} GB)", mem.dwMemoryLoad, used, total);
+    }
+
+    void ToggleVisible()
+    {
+        if (Visible) Hide();
+        else
+        {
+            Sample(); FitHeight();
+            Show(); TopMost = onTop; Activate();
+            Invalidate();
+        }
+        SaveSettings();
+        BeginInvoke((MethodInvoker)Trim);
+    }
+
+    // start hidden in the tray if it was hidden when last closed
+    protected override void SetVisibleCore(bool value)
+    {
+        if (startHidden && !IsHandleCreated) { startHidden = false; CreateHandle(); value = false; }
+        base.SetVisibleCore(value);
+    }
 
     Rectangle CleanRect()
     {
@@ -756,7 +840,10 @@ class Widget : Form
         m.Items.Add(itTm);
 
         m.Items.Add(new ToolStripSeparator());
-        ToolStripMenuItem itExit = new ToolStripMenuItem("Close widget");
+        ToolStripMenuItem itHide = new ToolStripMenuItem("Hide to tray");
+        itHide.Click += delegate { ToggleVisible(); };
+        m.Items.Add(itHide);
+        ToolStripMenuItem itExit = new ToolStripMenuItem("Exit");
         itExit.Click += delegate { Close(); };
         m.Items.Add(itExit);
 
@@ -790,6 +877,7 @@ class Widget : Form
                 x = (int)k.GetValue("X", int.MinValue);
                 y = (int)k.GetValue("Y", int.MinValue);
                 onTop = (int)k.GetValue("OnTop", 0) == 1;
+                startHidden = (int)k.GetValue("Hidden", 0) == 1;
                 maxRows = Math.Max(5, Math.Min(15, (int)k.GetValue("Rows", 12)));
                 interval = Math.Max(1000, (int)k.GetValue("Interval", 3000));
             }
@@ -811,6 +899,7 @@ class Widget : Form
         {
             k.SetValue("X", Left); k.SetValue("Y", Top);
             k.SetValue("OnTop", onTop ? 1 : 0);
+            k.SetValue("Hidden", Visible ? 0 : 1);
             k.SetValue("Rows", maxRows); k.SetValue("Interval", interval);
         }
     }
@@ -819,6 +908,8 @@ class Widget : Form
     {
         SaveSettings();
         timer.Stop();
+        if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
+        if (trayIcon != null) { Native.DestroyIcon(trayIcon.Handle); trayIcon = null; }
         Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
         base.OnFormClosed(e);
     }
