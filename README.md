@@ -1,6 +1,6 @@
 ﻿# RAM Widget
 
-A tiny desktop widget for Windows 10/11 that lists the apps using the most RAM, with their icons, and lets you end any of them with one click. It uses only about **4â€“10 MB of RAM** itself.
+A tiny desktop widget for Windows 10/11 that lists the apps using the most RAM, with their icons, and lets you end any of them with one click. It uses only about **4–10 MB of RAM** itself.
 
 ![screenshot](screenshot.png)
 
@@ -12,24 +12,25 @@ Open **PowerShell** and run:
 irm https://raw.githubusercontent.com/fahad-poran/RamWidget/main/install.ps1 | iex
 ```
 
-This installs it to `%LOCALAPPDATA%\RamWidget`, adds it to the Start Menu, sets it to start with Windows and launches it. No admin rights are needed.
+This installs it to `%LOCALAPPDATA%\RamWidget`, adds it to the Start Menu, sets it to start with Windows and launches it. No admin rights are needed. Run the same command again to update.
 
 Or download `RamWidget.exe` from [Releases](https://github.com/fahad-poran/RamWidget/releases/latest) and double-click it.
 
-> The exe is not code-signed, so Windows SmartScreen may say "Windows protected your PC". Click **More info â†’ Run anyway**.
+> The exe is not code-signed, so Windows SmartScreen may say "Windows protected your PC". Click **More info → Run anyway**.
 
 ## Use
 
-- **Ã—** next to an app â†’ turns into **End?** â†’ click again within 3 s to end the app (all of its processes).
-- **Clean Cache** â†’ **Sure? Click** â†’ click again to:
+- **Double-click** an app's icon or name → brings its window to the front (restores it if minimized). If it has no window (e.g. hidden in the tray) it is launched again, which shows most tray apps. Console programs are never re-launched.
+- **×** next to an app → turns into **End?** → click again within 3 s to end the app (all of its processes).
+- **Clean Cache** → **Sure? Click** → click again to:
   - ask every running app to hand back RAM it is not actively using, and
   - delete temp files older than 24 hours from `%TEMP%`, `C:\Windows\Temp`, `CrashDumps` and the Windows web cache. Files that are in use, read-only or newer than 24 hours are left alone.
 - Drag the widget anywhere; it remembers where you put it.
-
-Known limit: modern Store apps (Calculator, Settings) draw their windows from a separate host process, so double-clicking them shows "No window to open".
 - Right-click for options: Always on top, number of apps (8/10/12/15), refresh rate, Start with Windows, Open Task Manager, Close.
 
 Windows' own core processes (csrss, svchost, dwm, ...) are hidden so they can't be ended by mistake. Apps running as administrator can only be ended if the widget also runs as administrator.
+
+Known limit: modern Store apps (Calculator, Settings) draw their windows from a separate host process, so double-clicking them shows "No window to open".
 
 ## Uninstall
 
