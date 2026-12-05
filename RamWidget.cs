@@ -129,6 +129,8 @@ class Widget : Form
     Dictionary<int, long> prevCpu = new Dictionary<int, long>(), curCpu = new Dictionary<int, long>();
     NotifyIcon tray; Icon trayIcon; bool startHidden;
     bool hoverPin;
+    bool compact, hoverCompress;   // compressed: narrow, 5 rows, icons only, no search / footer
+    const int CompactRows = 5;
 
     int maxRows = 12, interval = 3000;
     bool onTop;
@@ -196,6 +198,7 @@ class Widget : Form
         mem.dwLength = (uint)Marshal.SizeOf(typeof(Native.MEMSTAT));
 
         LoadSettings();
+        search.Visible = !compact;
         TopMost = onTop;
         Sample();
         FitHeight();
@@ -318,7 +321,8 @@ class Widget : Form
             top.Sort(delegate (Entry a, Entry b) { int c = b.Cpu.CompareTo(a.Cpu); return c != 0 ? c : b.Bytes.CompareTo(a.Bytes); });
         else
             top.Sort(delegate (Entry a, Entry b) { return b.Bytes.CompareTo(a.Bytes); });
-        if (top.Count > maxRows) top.RemoveRange(maxRows, top.Count - maxRows);
+        int cap = compact ? CompactRows : maxRows;
+        if (top.Count > cap) top.RemoveRange(cap, top.Count - cap);
         foreach (Entry en in top) if (!en.Resolved) Resolve(en);
 
         if (armedKey != null && DateTime.Now > armedUntil) armedKey = null;
@@ -341,8 +345,36 @@ class Widget : Form
 
     // column positions (for a row whose End button is not armed)
     int MemRight0() { return W - pad - btnSz - S(8); }
-    Rectangle RamHeadRect() { return new Rectangle(MemRight0() - S(62), S(86), S(62), S(18)); }
-    Rectangle CpuHeadRect() { return new Rectangle(MemRight0() - S(62) - S(4) - S(44), S(86), S(44), S(18)); }
+    Rectangle RamHeadRect() { return compact ? Rectangle.Empty : new Rectangle(MemRight0() - S(62), S(86), S(62), S(18)); }
+    Rectangle CpuHeadRect() { return compact ? Rectangle.Empty : new Rectangle(MemRight0() - S(62) - S(4) - S(44), S(86), S(44), S(18)); }
+
+    // sizes for the full and the compressed widget
+    void SetDims()
+    {
+        W = compact ? S(196) : S(310);
+        headH = compact ? S(48) : S(108);
+        footH = compact ? 0 : S(32);
+    }
+
+    // the compress button: tap = small widget, tap again = full widget
+    void ToggleCompress()
+    {
+        int right = Left + Width;
+        compact = !compact;
+        SetDims();
+        if (compact)
+        {
+            ActiveControl = null;
+            if (search.Text.Length > 0) search.Text = ""; // a hidden filter would only confuse
+        }
+        search.Visible = !compact;
+        hover = -1; armedKey = null; cleanArmed = false;
+        Sample(); FitHeight();
+        Left = right - Width; // keep the right edge where it was
+        SaveSettings();
+        Invalidate();
+        BeginInvoke((MethodInvoker)Trim);
+    }
 
     void Resolve(Entry en)
     {
@@ -425,9 +457,23 @@ class Widget : Form
         // header: total RAM
         double total = mem.ullTotalPhys / 1073741824.0, used = (mem.ullTotalPhys - mem.ullAvailPhys) / 1073741824.0;
         Rectangle hr = new Rectangle(pad, S(8), w - 2 * pad, S(22));
-        TextRenderer.DrawText(g, "RAM", fHead, hr, Fg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-        TextRenderer.DrawText(g, string.Format("{0:0.0} / {1:0.0} GB  {2}%    CPU {3:0}%", used, total, mem.dwMemoryLoad, sysCpu), fSmall,
-            new Rectangle(pad, S(8), PinRect().Left - S(8) - pad, S(22)), Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        if (compact)
+        {
+            // one short line; while pointing at a row it names that app (names aren't drawn in rows)
+            Rectangle tr = new Rectangle(pad, S(8), CompressRect().Left - S(6) - pad, S(22));
+            if (hover >= 0 && hover < top.Count)
+                TextRenderer.DrawText(g, top[hover].Display, fName, tr, Fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+            else
+                TextRenderer.DrawText(g, string.Format("RAM {0}%   CPU {1:0}%", mem.dwMemoryLoad, sysCpu), fName, tr, Fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+        }
+        else
+        {
+            TextRenderer.DrawText(g, "RAM", fHead, hr, Fg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, string.Format("{0:0.0} / {1:0.0} GB  {2}%    CPU {3:0}%", used, total, mem.dwMemoryLoad, sysCpu), fSmall,
+                new Rectangle(pad, S(8), CompressRect().Left - S(8) - pad, S(22)), Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
         Rectangle bar = new Rectangle(pad, S(34), w - 2 * pad, S(6));
         RoundFill(g, BTrack, bar, S(3));
         Brush lb = mem.dwMemoryLoad >= 85 ? BRed : mem.dwMemoryLoad >= 70 ? BAmber : BBlue;
@@ -439,17 +485,26 @@ class Widget : Form
         TextRenderer.DrawText(g, onTop ? "\uE840" : "\uE718", fIcon, pr, onTop || hoverPin ? Color.White : Dim,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-        // search box background + magnifier
-        Rectangle sr = SearchRect();
-        RoundFill(g, BSearch, sr, S(5));
-        TextRenderer.DrawText(g, "\uE721", fIcon, new Rectangle(sr.X + S(6), sr.Y, S(18), sr.Height), Dim,
+        // compress / expand toggle, beside the pin
+        Rectangle cpr = CompressRect();
+        if (hoverCompress) RoundFill(g, BBtn, cpr, S(4));
+        TextRenderer.DrawText(g, compact ? "\uE740" : "\uE73F", fIcon, cpr, hoverCompress ? Color.White : Dim,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-        // column headings (click CPU / RAM to sort)
-        TextFormatFlags hf = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
-        TextRenderer.DrawText(g, "App", fSmall, new Rectangle(pad, S(86), S(60), S(18)), Faint, hf | TextFormatFlags.Left);
-        TextRenderer.DrawText(g, sortCpu ? "CPU \u25BC" : "CPU", fSmall, CpuHeadRect(), sortCpu ? Fg : Faint, hf | TextFormatFlags.Right);
-        TextRenderer.DrawText(g, sortCpu ? "RAM" : "RAM \u25BC", fSmall, RamHeadRect(), sortCpu ? Faint : Fg, hf | TextFormatFlags.Right);
+        if (!compact)
+        {
+            // search box background + magnifier
+            Rectangle sr = SearchRect();
+            RoundFill(g, BSearch, sr, S(5));
+            TextRenderer.DrawText(g, "\uE721", fIcon, new Rectangle(sr.X + S(6), sr.Y, S(18), sr.Height), Dim,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            // column headings (click CPU / RAM to sort)
+            TextFormatFlags hf = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
+            TextRenderer.DrawText(g, "App", fSmall, new Rectangle(pad, S(86), S(60), S(18)), Faint, hf | TextFormatFlags.Left);
+            TextRenderer.DrawText(g, sortCpu ? "CPU \u25BC" : "CPU", fSmall, CpuHeadRect(), sortCpu ? Fg : Faint, hf | TextFormatFlags.Right);
+            TextRenderer.DrawText(g, sortCpu ? "RAM" : "RAM \u25BC", fSmall, RamHeadRect(), sortCpu ? Faint : Fg, hf | TextFormatFlags.Right);
+        }
 
         if (top.Count == 0 && search.Text.Trim().Length > 0)
             TextRenderer.DrawText(g, "No running app matches", fName, new Rectangle(pad, headH, w - 2 * pad, rowH), Dim,
@@ -484,9 +539,12 @@ class Widget : Form
             TextRenderer.DrawText(g, FmtCpu(en.Cpu), fName, new Rectangle(cpuRight - cpuW, y, cpuW, rowH), cc,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-            string nm = en.Count > 1 ? en.Display + "  (" + en.Count + ")" : en.Display;
-            TextRenderer.DrawText(g, nm, fName, new Rectangle(nameX, y, cpuRight - cpuW - S(6) - nameX, rowH), Fg,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+            if (!compact)
+            {
+                string nm = en.Count > 1 ? en.Display + "  (" + en.Count + ")" : en.Display;
+                TextRenderer.DrawText(g, nm, fName, new Rectangle(nameX, y, cpuRight - cpuW - S(6) - nameX, rowH), Fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+            }
 
             // usage bar relative to the biggest app
             int bw = (int)((memRight - nameX) * (sortCpu ? Math.Min(1.0, en.Cpu / maxC) : (double)en.Bytes / maxB));
@@ -506,7 +564,8 @@ class Widget : Form
             }
         }
 
-        // footer
+        // footer (not in the compressed widget)
+        if (compact) return;
         int fy = headH + Math.Max(top.Count, 1) * rowH;
         g.SmoothingMode = SmoothingMode.None;
         g.DrawLine(PLine, 0, fy, w, fy);
@@ -524,7 +583,8 @@ class Widget : Form
     }
 
     Rectangle PinRect() { return new Rectangle(W - pad - S(22), S(8), S(22), S(22)); }
-    Rectangle SearchRect() { return new Rectangle(pad, S(50), W - 2 * pad, S(28)); }
+    Rectangle CompressRect() { return new Rectangle(PinRect().Left - S(4) - S(22), S(8), S(22), S(22)); }
+    Rectangle SearchRect() { return compact ? Rectangle.Empty : new Rectangle(pad, S(50), W - 2 * pad, S(28)); }
 
     void TogglePin() { onTop = !onTop; TopMost = onTop; SaveSettings(); Invalidate(); }
 
@@ -567,6 +627,10 @@ class Widget : Form
         pin.Checked = onTop;
         pin.Click += delegate { TogglePin(); };
         m.Items.Add(pin);
+        ToolStripMenuItem cmp = new ToolStripMenuItem("Compress");
+        cmp.Checked = compact;
+        cmp.Click += delegate { ToggleCompress(); };
+        m.Items.Add(cmp);
         m.Items.Add(new ToolStripSeparator());
         ToolStripMenuItem exit = new ToolStripMenuItem("Exit");
         exit.Click += delegate { Close(); };
@@ -607,6 +671,7 @@ class Widget : Form
 
     Rectangle CleanRect()
     {
+        if (compact) return Rectangle.Empty;
         int fy = headH + Math.Max(top.Count, 1) * rowH;
         int bw = S(92), bh = S(20);
         return new Rectangle(ClientSize.Width - pad - bw, fy + (footH - bh) / 2, bw, bh);
@@ -627,6 +692,8 @@ class Widget : Form
         bool hb = r >= 0 && BtnRect(r).Contains(e.Location);
         bool hc = CleanRect().Contains(e.Location);
         bool hp = PinRect().Contains(e.Location);
+        bool hk = CompressRect().Contains(e.Location);
+        if (hk != hoverCompress) { hoverCompress = hk; Invalidate(); }
         if (pressed && e.Button == MouseButtons.Left &&
             (Math.Abs(e.X - pressAt.X) > SystemInformation.DragSize.Width || Math.Abs(e.Y - pressAt.Y) > SystemInformation.DragSize.Height))
         {
@@ -641,7 +708,7 @@ class Widget : Form
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (hover != -1 || hoverClean || hoverPin) { hover = -1; hoverBtn = false; hoverClean = false; hoverPin = false; Invalidate(); }
+        if (hover != -1 || hoverClean || hoverPin || hoverCompress) { hover = -1; hoverBtn = false; hoverClean = false; hoverPin = false; hoverCompress = false; Invalidate(); }
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -651,6 +718,7 @@ class Widget : Form
         if (e.Button != MouseButtons.Left) return;
 
         if (PinRect().Contains(e.Location)) { TogglePin(); return; }
+        if (CompressRect().Contains(e.Location)) { ToggleCompress(); return; }
         if (CpuHeadRect().Contains(e.Location) || RamHeadRect().Contains(e.Location))
         {
             bool cpu = CpuHeadRect().Contains(e.Location);
@@ -875,6 +943,11 @@ class Widget : Form
         itTop.Click += delegate { TogglePin(); };
         m.Items.Add(itTop);
 
+        ToolStripMenuItem itCmp = new ToolStripMenuItem("Compress");
+        itCmp.Checked = compact;
+        itCmp.Click += delegate { ToggleCompress(); };
+        m.Items.Add(itCmp);
+
         ToolStripMenuItem itRows = new ToolStripMenuItem("Apps to show");
         foreach (int n in new int[] { 8, 10, 12, 15 })
         {
@@ -948,8 +1021,10 @@ class Widget : Form
                 sortCpu = (int)k.GetValue("SortCpu", 0) == 1;
                 maxRows = Math.Max(5, Math.Min(15, (int)k.GetValue("Rows", 12)));
                 interval = Math.Max(1000, (int)k.GetValue("Interval", 3000));
+                compact = (int)k.GetValue("Compact", 0) == 1;
             }
         }
+        SetDims();
         bool visible = false;
         foreach (Screen sc in Screen.AllScreens)
             if (sc.WorkingArea.Contains(x + S(40), y + S(20)))
@@ -975,6 +1050,7 @@ class Widget : Form
             k.SetValue("Hidden", Visible ? 0 : 1);
             k.SetValue("SortCpu", sortCpu ? 1 : 0);
             k.SetValue("Rows", maxRows); k.SetValue("Interval", interval);
+            k.SetValue("Compact", compact ? 1 : 0);
         }
     }
 
