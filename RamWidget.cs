@@ -16,6 +16,9 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -84,7 +87,25 @@ class Entry
     public int Count;         // number of processes
     public int Pid;           // one pid, used to find the exe path
     public bool Resolved;
+    public bool Console;      // console program (never re-launched)
+    public bool HadWindow;    // showed a normal window at some point (or was ended from the widget)
     public int Idle;          // ticks since last seen
+}
+
+// an app that was running and has closed (Closed tab)
+class Closed
+{
+    public string Key, Display, ExePath;
+    public Bitmap Icon;       // own copy, so it outlives the Entry
+    public DateTime When;
+}
+
+// one network adapter (Network tab)
+class NetRow
+{
+    public string Name, Ip;
+    public long Speed;        // link speed, bits per second
+    public bool Wifi, Wired;
 }
 
 class Widget : Form
@@ -129,8 +150,34 @@ class Widget : Form
     Dictionary<int, long> prevCpu = new Dictionary<int, long>(), curCpu = new Dictionary<int, long>();
     NotifyIcon tray; Icon trayIcon; bool startHidden;
     bool hoverPin;
-    bool compact, hoverCompress;   // compressed: narrow, 5 rows, icons only, no search / footer
-    const int CompactRows = 5;
+    bool compact, hoverCompress;   // compressed: narrow, icons only, no search / tabs / footer
+    int miniRows = 10;             // apps shown in the compressed widget (5 / 10 / 15 / 20)
+    const int ListCap = 50;        // apps listed in the full widget (scroll to see them)
+    const int ClosedCap = 20;      // apps kept in the Closed tab
+
+    // scrolling (full widget)
+    int scroll;                    // first visible row
+    bool dragThumb; int dragOffY;
+
+    // tabs: 0 = RAM, 1 = Closed, 2 = Network (always starts on RAM)
+    int tab, hoverTab = -1;
+    static readonly string[] TabNames = { "RAM", "Closed", "Network" };
+
+    // Closed tab
+    readonly List<Closed> closed = new List<Closed>();
+    readonly HashSet<int> winPids = new HashSet<int>();
+    Native.EnumWindowsProc winCb;
+    static readonly string WinDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\') + "\\";
+
+    // Network tab (only sampled while it is open)
+    readonly List<NetRow> nets = new List<NetRow>(4);
+    long netRx, netTx, netStamp;
+    double netDown = -1, netUp = -1;
+    string publicIp; bool ipChecking;
+    int netState;                  // 0 = not connected, 1 = connected without internet, 2 = internet
+    object nlm; bool nlmFailed;    // Windows Network List Manager (same check as the taskbar icon)
+    int hoverNet = -1;             // adapter row, -2 = public IP row
+    bool hoverIpBtn;
 
     int maxRows = 12, interval = 3000;
     bool onTop;
@@ -181,7 +228,7 @@ class Widget : Form
         Rectangle sr = SearchRect();
         int sx = sr.X + S(28);
         search.SetBounds(sx, sr.Y + (sr.Height - search.PreferredHeight) / 2, sr.Right - S(8) - sx, search.PreferredHeight);
-        search.TextChanged += delegate { hover = -1; Sample(); FitHeight(); Invalidate(); BeginInvoke((MethodInvoker)Trim); };
+        search.TextChanged += delegate { hover = -1; scroll = 0; Sample(); FitHeight(); Invalidate(); BeginInvoke((MethodInvoker)Trim); };
         search.KeyDown += delegate (object o, KeyEventArgs ke)
         {
             if (ke.KeyCode == Keys.Enter) { ke.SuppressKeyPress = true; if (top.Count > 0) OpenApp(top[0]); }
@@ -192,13 +239,15 @@ class Widget : Form
         using (Icon ic = new Icon(SystemIcons.Application, iconSz, iconSz))
             defIcon = new Bitmap(ic.ToBitmap(), iconSz, iconSz);
 
+        winCb = WinCallback;
         myPid = Native.GetCurrentProcessId();
         Native.ProcessIdToSessionId(myPid, out mySession);
         buf = Marshal.AllocHGlobal(bufLen);
         mem.dwLength = (uint)Marshal.SizeOf(typeof(Native.MEMSTAT));
 
         LoadSettings();
-        search.Visible = !compact;
+        search.Visible = !compact && tab == 0;
+        if (tab == 2) SampleNet();
         TopMost = onTop;
         Sample();
         FitHeight();
@@ -207,7 +256,7 @@ class Widget : Form
         timer.Interval = interval;
         timer.Tick += delegate
         {
-            if (Visible) { Sample(); FitHeight(); Invalidate(); }
+            if (Visible) { Sample(); if (tab == 2) SampleNet(); FitHeight(); Invalidate(); }
             else { Native.GlobalMemoryStatusEx(ref mem); SampleSysCpu(); } // hidden: only keep the tray tooltip fresh
             UpdateTrayText();
             // every ~minute: clear short-lived garbage and give the pages back to Windows
@@ -269,6 +318,9 @@ class Widget : Form
 
         foreach (Entry en in map.Values) { en.Bytes = 0; en.Count = 0; if (cpuFresh) en.Cpu = 0; }
 
+        // which processes show a normal window (used to tell real apps from background helpers)
+        if (cpuFresh) { winPids.Clear(); Native.EnumWindows(winCb, IntPtr.Zero); }
+
         // SYSTEM_PROCESS_INFORMATION (x64 layout)
         long off = 0;
         while (true)
@@ -291,8 +343,12 @@ class Widget : Form
             {
                 string name = Marshal.PtrToStringUni(nameBuf, nameLen / 2);
                 Entry en;
-                if (!map.TryGetValue(name, out en)) { en = new Entry(); en.Key = name; map[name] = en; }
+                bool back = false;
+                if (!map.TryGetValue(name, out en)) { en = new Entry(); en.Key = name; map[name] = en; back = true; }
+                else if (en.Idle > 0) back = true;
+                if (back && closed.Count > 0) RemoveClosed(name); // running again
                 en.Bytes += priv; en.Count++; en.Pid = pid; en.Idle = 0;
+                if (winPids.Contains(pid)) en.HadWindow = true;
                 if (cpuFresh && cpuScale > 0 && prevCpu.TryGetValue(pid, out prevT) && cpuT >= prevT)
                     en.Cpu += (cpuT - prevT) * cpuScale;
             }
@@ -308,8 +364,14 @@ class Widget : Form
         stale.Clear();
         foreach (Entry en in map.Values)
         {
-            if (en.Count == 0) { if (++en.Idle > 20) stale.Add(en.Key); continue; }
+            if (en.Count == 0)
+            {
+                if (en.Idle == 0) NoteClosed(en); // just closed
+                if (++en.Idle > 20) stale.Add(en.Key);
+                continue;
+            }
             if (Hidden.Contains(en.Key)) continue;
+            if (en.HadWindow && !en.Resolved) Resolve(en); // so it can be reopened from the Closed tab
             if (q.Length == 0) { top.Add(en); continue; }
             if (!en.Resolved) Resolve(en); // names/icons are cached, so this happens once per app
             if (en.Key.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -321,9 +383,10 @@ class Widget : Form
             top.Sort(delegate (Entry a, Entry b) { int c = b.Cpu.CompareTo(a.Cpu); return c != 0 ? c : b.Bytes.CompareTo(a.Bytes); });
         else
             top.Sort(delegate (Entry a, Entry b) { return b.Bytes.CompareTo(a.Bytes); });
-        int cap = compact ? CompactRows : maxRows;
+        int cap = compact ? miniRows : ListCap;
         if (top.Count > cap) top.RemoveRange(cap, top.Count - cap);
         foreach (Entry en in top) if (!en.Resolved) Resolve(en);
+        ClampScroll();
 
         if (armedKey != null && DateTime.Now > armedUntil) armedKey = null;
         if (status != null && DateTime.Now > statusUntil) status = null;
@@ -343,16 +406,326 @@ class Widget : Form
 
     static string FmtCpu(double c) { return c < 9.95 ? c.ToString("0.0") + "%" : c.ToString("0") + "%"; }
 
+    // EnumWindows callback: remember processes that own a normal, visible, titled window
+    bool WinCallback(IntPtr h, IntPtr l)
+    {
+        if (!Native.IsWindowVisible(h)) return true;
+        if (Native.GetWindow(h, 4 /* GW_OWNER */) != IntPtr.Zero) return true;
+        if ((Native.GetWindowLong(h, -20 /* GWL_EXSTYLE */) & 0x80 /* TOOLWINDOW */) != 0) return true;
+        if (Native.GetWindowTextLength(h) == 0) return true;
+        int pid; Native.GetWindowThreadProcessId(h, out pid);
+        winPids.Add(pid);
+        return true;
+    }
+
+    // ------------------------------------------------------------------ closed apps
+    void NoteClosed(Entry en)
+    {
+        if (!en.Resolved || en.ExePath == null || en.Console || !en.HadWindow) return;
+        if (Hidden.Contains(en.Key) || string.Equals(en.Key, "explorer.exe", StringComparison.OrdinalIgnoreCase)) return;
+        if (en.ExePath.StartsWith(WinDir + "System32\\", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(en.Key, "notepad.exe", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(en.Key, "mspaint.exe", StringComparison.OrdinalIgnoreCase)) return; // Windows helpers
+        RemoveClosed(en.Key);
+        Closed c = new Closed();
+        c.Key = en.Key; c.Display = en.Display; c.ExePath = en.ExePath; c.When = DateTime.Now;
+        if (en.Icon != null) c.Icon = new Bitmap(en.Icon);
+        closed.Insert(0, c);
+        while (closed.Count > ClosedCap)
+        {
+            Closed old = closed[closed.Count - 1];
+            if (old.Icon != null) old.Icon.Dispose();
+            closed.RemoveAt(closed.Count - 1);
+        }
+    }
+
+    void RemoveClosed(string key)
+    {
+        for (int i = closed.Count - 1; i >= 0; i--)
+            if (string.Equals(closed[i].Key, key, StringComparison.OrdinalIgnoreCase))
+            {
+                if (closed[i].Icon != null) closed[i].Icon.Dispose();
+                closed.RemoveAt(i);
+            }
+    }
+
+    void ClearClosed()
+    {
+        foreach (Closed c in closed) if (c.Icon != null) c.Icon.Dispose();
+        closed.Clear();
+        scroll = 0;
+    }
+
+    void Reopen(Closed c)
+    {
+        bool ok = false;
+        try { Process.Start(new ProcessStartInfo(c.ExePath) { UseShellExecute = true }); ok = true; }
+        catch
+        {
+            // Store apps can't be started from their folder; their name (e.g. notepad.exe) usually works
+            try { Process.Start(new ProcessStartInfo(c.Key) { UseShellExecute = true }); ok = true; } catch { }
+        }
+        status = (ok ? "Opened " : "Can't open ") + c.Display;
+        if (ok) RemoveClosed(c.Key);
+        statusUntil = DateTime.Now.AddSeconds(4);
+        hover = -1; ClampScroll(); FitHeight(); Invalidate();
+        BeginInvoke((MethodInvoker)Trim);
+    }
+
+    static string Ago(DateTime t)
+    {
+        TimeSpan d = DateTime.Now - t;
+        if (d.TotalMinutes < 1) return "just now";
+        if (d.TotalHours < 1) return (int)d.TotalMinutes + " min ago";
+        if (d.TotalDays < 1) return (int)d.TotalHours + " h ago";
+        return (int)d.TotalDays + " d ago";
+    }
+
+    // ------------------------------------------------------------------ list / scroll
+    int ListCount() { return tab == 0 ? top.Count : tab == 1 ? closed.Count : 0; }
+    int VisibleRows() { return tab == 2 ? 0 : Math.Min(ListCount(), compact ? miniRows : maxRows); }
+    int BodyH() { return tab == 2 ? (compact ? 0 : NetBodyH()) : Math.Max(VisibleRows(), 1) * rowH; }
+
+    void ClampScroll()
+    {
+        if (compact) { scroll = 0; return; }
+        int max = Math.Max(0, ListCount() - VisibleRows());
+        if (scroll > max) scroll = max;
+        if (scroll < 0) scroll = 0;
+    }
+
+    Rectangle ScrollTrackRect()
+    {
+        if (compact || tab == 2 || ListCount() <= VisibleRows()) return Rectangle.Empty;
+        return new Rectangle(W - S(6), headH, S(3), VisibleRows() * rowH);
+    }
+
+    Rectangle ScrollThumbRect()
+    {
+        Rectangle tr = ScrollTrackRect();
+        if (tr.IsEmpty) return tr;
+        int n = ListCount(), v = VisibleRows();
+        int h = Math.Max(S(16), tr.Height * v / n);
+        int y = tr.Y + (tr.Height - h) * scroll / Math.Max(1, n - v);
+        return new Rectangle(tr.X, y, tr.Width, h);
+    }
+
+    void ScrollTo(int s0)
+    {
+        int old = scroll;
+        scroll = s0; ClampScroll();
+        if (scroll != old)
+        {
+            hover = RowAt(PointToClient(Cursor.Position));
+            armedKey = null;
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (compact) return;
+        ScrollTo(scroll - e.Delta / 120);
+    }
+
+    // ------------------------------------------------------------------ network
+    void SampleNet()
+    {
+        nets.Clear();
+        long rx = 0, tx = 0;
+        NetworkInterface[] all;
+        try { all = NetworkInterface.GetAllNetworkInterfaces(); } catch { return; }
+        List<NetRow> others = null;
+        foreach (NetworkInterface ni in all)
+        {
+            try
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                NetworkInterfaceType t = ni.NetworkInterfaceType;
+                if (t == NetworkInterfaceType.Loopback || t == NetworkInterfaceType.Tunnel) continue;
+                IPInterfaceProperties ip = ni.GetIPProperties();
+                string v4 = null;
+                foreach (UnicastIPAddressInformation u in ip.UnicastAddresses)
+                {
+                    if (u.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                    string a = u.Address.ToString();
+                    if (a.StartsWith("169.254.")) continue; // link-local: no real connection
+                    v4 = a; break;
+                }
+                if (v4 == null) continue;
+                bool gw = false;
+                foreach (GatewayIPAddressInformation g in ip.GatewayAddresses)
+                    if (g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)) { gw = true; break; }
+                NetRow r = new NetRow(); r.Name = ni.Name; r.Ip = v4; r.Speed = ni.Speed;
+                r.Wifi = t == NetworkInterfaceType.Wireless80211;
+                r.Wired = t == NetworkInterfaceType.Ethernet || t == NetworkInterfaceType.GigabitEthernet || t == NetworkInterfaceType.FastEthernetT;
+                if (gw)
+                {
+                    // adapters with a gateway carry the internet traffic
+                    IPInterfaceStatistics st = ni.GetIPStatistics();
+                    rx += st.BytesReceived; tx += st.BytesSent;
+                    nets.Add(r);
+                }
+                else { if (others == null) others = new List<NetRow>(); others.Add(r); }
+            }
+            catch { }
+        }
+        bool anyGateway = nets.Count > 0;
+        if (others != null) nets.AddRange(others);
+        if (nets.Count > 3) nets.RemoveRange(3, nets.Count - 3);
+        netState = InternetState(anyGateway);
+
+        long now = Stopwatch.GetTimestamp();
+        if (netStamp != 0)
+        {
+            double sec = (now - netStamp) / (double)Stopwatch.Frequency;
+            if (sec > 0.2)
+            {
+                netDown = Math.Max(0, (rx - netRx) / sec);
+                netUp = Math.Max(0, (tx - netTx) / sec);
+            }
+        }
+        netStamp = now; netRx = rx; netTx = tx;
+    }
+
+    // asks Windows whether there is internet (no traffic from the widget); falls back to "has a gateway"
+    int InternetState(bool anyGateway)
+    {
+        if (!nlmFailed)
+        {
+            try
+            {
+                if (nlm == null) nlm = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B")));
+                int c = (int)nlm.GetType().InvokeMember("GetConnectivity", System.Reflection.BindingFlags.InvokeMethod, null, nlm, null);
+                if ((c & 0x440) != 0) return 2;                       // IPv4 / IPv6 internet
+                if ((c & 0x333) != 0 || anyGateway) return 1;         // local network / subnet / no traffic
+                return 0;
+            }
+            catch { nlmFailed = true; }
+        }
+        return anyGateway ? 1 : 0;
+    }
+
+    // status line + adapters + speed block + public IP row
+    int NetBodyH() { return (1 + Math.Max(nets.Count, 1)) * rowH + S(50) + rowH; }
+    int NetSpeedY() { return headH + (1 + Math.Max(nets.Count, 1)) * rowH; }
+    Rectangle NetIpRowRect() { return !compact && tab == 2 ? new Rectangle(0, NetSpeedY() + S(50), W, rowH) : Rectangle.Empty; }
+    Rectangle IpBtnRect()
+    {
+        Rectangle r = NetIpRowRect();
+        if (r.IsEmpty || publicIp == null || ipChecking) return Rectangle.Empty;
+        return new Rectangle(W - pad - btnSz, r.Y + (rowH - btnSz) / 2, btnSz, btnSz);
+    }
+
+    // adapter row index, -2 = public IP row, -1 = none
+    int NetAt(Point p)
+    {
+        if (compact || tab != 2 || p.Y < headH) return -1;
+        if (NetIpRowRect().Contains(p)) return -2;
+        int i = (p.Y - headH) / rowH - 1; // first line is the internet status
+        return i >= 0 && i < nets.Count && p.Y < NetSpeedY() ? i : -1;
+    }
+
+    void CheckPublicIp()
+    {
+        if (ipChecking) return;
+        ipChecking = true; Invalidate();
+        Thread t = new Thread(delegate ()
+        {
+            string ip = null;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
+                HttpWebRequest rq = (HttpWebRequest)WebRequest.Create("https://api.ipify.org");
+                rq.Timeout = 8000; rq.ReadWriteTimeout = 8000; rq.UserAgent = "RamWidget";
+                using (WebResponse rs = rq.GetResponse())
+                using (StreamReader sr = new StreamReader(rs.GetResponseStream()))
+                    ip = sr.ReadToEnd().Trim();
+                IPAddress parsed;
+                if (!IPAddress.TryParse(ip, out parsed)) ip = null;
+            }
+            catch { ip = null; }
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    ipChecking = false;
+                    if (ip != null) publicIp = ip;
+                    else { status = "Public IP: no internet"; statusUntil = DateTime.Now.AddSeconds(5); }
+                    Invalidate(); Trim();
+                });
+            }
+            catch { }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    void CopyText(string txt)
+    {
+        try { Clipboard.SetText(txt); status = "Copied " + txt; }
+        catch { status = "Couldn't copy"; }
+        statusUntil = DateTime.Now.AddSeconds(3);
+        Invalidate();
+    }
+
+    static string FmtRate(double bps)
+    {
+        if (bps < 0) return "\u2026";
+        double kb = bps / 1024;
+        return kb >= 1024 ? (kb / 1024).ToString("0.0") + " MB/s" : kb.ToString("0") + " KB/s";
+    }
+
+    static string FmtLink(long bits)
+    {
+        if (bits <= 0) return "";
+        return bits >= 1000000000L ? (bits / 1e9).ToString("0.#") + " Gbps" : (bits / 1e6).ToString("0") + " Mbps";
+    }
+
+    // ------------------------------------------------------------------ layout
     // column positions (for a row whose End button is not armed)
     int MemRight0() { return W - pad - btnSz - S(8); }
-    Rectangle RamHeadRect() { return compact ? Rectangle.Empty : new Rectangle(MemRight0() - S(62), S(86), S(62), S(18)); }
-    Rectangle CpuHeadRect() { return compact ? Rectangle.Empty : new Rectangle(MemRight0() - S(62) - S(4) - S(44), S(86), S(44), S(18)); }
+    Rectangle RamHeadRect() { return compact || tab != 0 ? Rectangle.Empty : new Rectangle(MemRight0() - S(62), S(86), S(62), S(18)); }
+    Rectangle CpuHeadRect() { return compact || tab != 0 ? Rectangle.Empty : new Rectangle(MemRight0() - S(62) - S(4) - S(44), S(86), S(44), S(18)); }
+
+    // tabs live in the footer, left of the Clean Cache / Clear list button
+    Rectangle TabRect(int t)
+    {
+        if (compact) return Rectangle.Empty;
+        int[] ws = { S(38), S(52), S(62) };
+        int x = pad - S(6);
+        for (int i = 0; i < t; i++) x += ws[i] + S(2);
+        int fy = headH + BodyH();
+        return new Rectangle(x, fy + (footH - S(24)) / 2, ws[t], S(24));
+    }
+
+    int TabAt(Point p)
+    {
+        for (int t = 0; t < 3; t++) if (TabRect(t).Contains(p)) return t;
+        return -1;
+    }
+
+    void SetTab(int t)
+    {
+        if (t == tab || compact) return;
+        tab = t;
+        ActiveControl = null;
+        hover = -1; hoverNet = -1; armedKey = null; cleanArmed = false; scroll = 0;
+        if (tab == 2) { netStamp = 0; netDown = netUp = -1; SampleNet(); }
+        else nets.Clear();
+        SetDims();
+        search.Visible = tab == 0;
+        Sample(); FitHeight(); SaveSettings(); Invalidate();
+        BeginInvoke((MethodInvoker)Trim);
+    }
 
     // sizes for the full and the compressed widget
     void SetDims()
     {
         W = compact ? S(196) : S(310);
-        headH = compact ? S(48) : S(108);
+        if (compact) headH = tab == 2 ? S(66) : S(48);  // mini Network is only the speed meter
+        else headH = tab == 0 ? S(108) : S(48);
         footH = compact ? 0 : S(32);
     }
 
@@ -360,15 +733,16 @@ class Widget : Form
     void ToggleCompress()
     {
         int right = Left + Width;
-        compact = !compact;
+        compact = !compact;   // the tab stays: RAM, Closed and Network each have a mini view
         SetDims();
         if (compact)
         {
             ActiveControl = null;
             if (search.Text.Length > 0) search.Text = ""; // a hidden filter would only confuse
         }
-        search.Visible = !compact;
-        hover = -1; armedKey = null; cleanArmed = false;
+        search.Visible = !compact && tab == 0;
+        if (tab == 2 && nets.Count == 0) SampleNet();
+        hover = -1; hoverNet = -1; armedKey = null; cleanArmed = false; scroll = 0;
         Sample(); FitHeight();
         Left = right - Width; // keep the right edge where it was
         SaveSettings();
@@ -392,6 +766,7 @@ class Widget : Form
         }
         if (path == null) return;
         en.ExePath = path;
+        en.Console = IsConsoleExe(path);
 
         try
         {
@@ -410,7 +785,7 @@ class Widget : Form
 
     void FitHeight()
     {
-        int h = headH + Math.Max(top.Count, 1) * rowH + footH;
+        int h = headH + BodyH() + footH;
         if (ClientSize.Height != h || ClientSize.Width != W) ClientSize = new Size(W, h);
     }
 
@@ -423,9 +798,9 @@ class Widget : Form
 
     Rectangle BtnRect(int i)
     {
-        bool armed = armedKey != null && top[i].Key == armedKey;
+        bool armed = tab == 0 && armedKey != null && i < top.Count && top[i].Key == armedKey;
         int bw = armed ? S(46) : btnSz;
-        int y = headH + i * rowH;
+        int y = headH + (i - scroll) * rowH;
         return new Rectangle(ClientSize.Width - pad - bw, y + (rowH - btnSz) / 2, bw, btnSz);
     }
 
@@ -454,50 +829,56 @@ class Widget : Form
         int w = ClientSize.Width;
         g.Clear(Bg);
 
-        // header: total RAM
+        TextFormatFlags lf = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
+        TextFormatFlags rf = TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
+        TextFormatFlags cf = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
+
+        // header: total RAM (or a short message, or the mini speed meter)
         double total = mem.ullTotalPhys / 1073741824.0, used = (mem.ullTotalPhys - mem.ullAvailPhys) / 1073741824.0;
-        Rectangle hr = new Rectangle(pad, S(8), w - 2 * pad, S(22));
-        if (compact)
-        {
-            // one short line; while pointing at a row it names that app (names aren't drawn in rows)
-            Rectangle tr = new Rectangle(pad, S(8), CompressRect().Left - S(6) - pad, S(22));
-            if (hover >= 0 && hover < top.Count)
-                TextRenderer.DrawText(g, top[hover].Display, fName, tr, Fg,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-            else
-                TextRenderer.DrawText(g, string.Format("RAM {0}%   CPU {1:0}%", mem.dwMemoryLoad, sysCpu), fName, tr, Fg,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-        }
+        Rectangle tr = new Rectangle(pad, S(8), CompressRect().Left - S(6) - pad, S(22));
+        if (compact && tab == 2) PaintMiniNet(g, w, lf, cf);
         else
         {
-            TextRenderer.DrawText(g, "RAM", fHead, hr, Fg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, string.Format("{0:0.0} / {1:0.0} GB  {2}%    CPU {3:0}%", used, total, mem.dwMemoryLoad, sysCpu), fSmall,
-                new Rectangle(pad, S(8), CompressRect().Left - S(8) - pad, S(22)), Dim, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            if (status != null)
+                TextRenderer.DrawText(g, status, fSmall, tr, Warm, lf);
+            else if (compact)
+            {
+                // one short line; while pointing at a row it names that app (names aren't drawn in rows)
+                string ht;
+                if (tab == 1) ht = hover >= 0 && hover < closed.Count ? closed[hover].Display : "Closed apps (" + closed.Count + ")";
+                else ht = hover >= 0 && hover < top.Count ? top[hover].Display : string.Format("RAM {0}%   CPU {1:0}%", mem.dwMemoryLoad, sysCpu);
+                TextRenderer.DrawText(g, ht, fName, tr, Fg, lf);
+            }
+            else
+            {
+                TextRenderer.DrawText(g, "RAM", fHead, tr, Fg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(g, string.Format("{0:0.0} / {1:0.0} GB  {2}%    CPU {3:0}%", used, total, mem.dwMemoryLoad, sysCpu), fSmall,
+                    new Rectangle(pad, S(8), CompressRect().Left - S(8) - pad, S(22)), Dim, rf);
+            }
+            Rectangle bar = new Rectangle(pad, S(34), w - 2 * pad, S(6));
+            RoundFill(g, BTrack, bar, S(3));
+            Brush lb = mem.dwMemoryLoad >= 85 ? BRed : mem.dwMemoryLoad >= 70 ? BAmber : BBlue;
+            RoundFill(g, lb, new Rectangle(bar.X, bar.Y, (int)(bar.Width * mem.dwMemoryLoad / 100.0), bar.Height), S(3));
         }
-        Rectangle bar = new Rectangle(pad, S(34), w - 2 * pad, S(6));
-        RoundFill(g, BTrack, bar, S(3));
-        Brush lb = mem.dwMemoryLoad >= 85 ? BRed : mem.dwMemoryLoad >= 70 ? BAmber : BBlue;
-        RoundFill(g, lb, new Rectangle(bar.X, bar.Y, (int)(bar.Width * mem.dwMemoryLoad / 100.0), bar.Height), S(3));
 
         // pin (always on top) toggle
         Rectangle pr = PinRect();
         if (onTop || hoverPin) RoundFill(g, onTop ? BBlue : BBtn, pr, S(4));
-        TextRenderer.DrawText(g, onTop ? "\uE840" : "\uE718", fIcon, pr, onTop || hoverPin ? Color.White : Dim,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        TextRenderer.DrawText(g, onTop ? "\uE840" : "\uE718", fIcon, pr, onTop || hoverPin ? Color.White : Dim, cf);
 
         // compress / expand toggle, beside the pin
         Rectangle cpr = CompressRect();
         if (hoverCompress) RoundFill(g, BBtn, cpr, S(4));
-        TextRenderer.DrawText(g, compact ? "\uE740" : "\uE73F", fIcon, cpr, hoverCompress ? Color.White : Dim,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        TextRenderer.DrawText(g, compact ? "\uE740" : "\uE73F", fIcon, cpr, hoverCompress ? Color.White : Dim, cf);
 
-        if (!compact)
+        if (compact && tab == 2) return; // the mini speed meter is just the header
+
+        if (!compact && tab == 0)
         {
             // search box background + magnifier
             Rectangle sr = SearchRect();
             RoundFill(g, BSearch, sr, S(5));
-            TextRenderer.DrawText(g, "\uE721", fIcon, new Rectangle(sr.X + S(6), sr.Y, S(18), sr.Height), Dim,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, "\uE721", fIcon, new Rectangle(sr.X + S(6), sr.Y, S(18), sr.Height), Dim, cf);
 
             // column headings (click CPU / RAM to sort)
             TextFormatFlags hf = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
@@ -506,22 +887,62 @@ class Widget : Form
             TextRenderer.DrawText(g, sortCpu ? "RAM" : "RAM \u25BC", fSmall, RamHeadRect(), sortCpu ? Faint : Fg, hf | TextFormatFlags.Right);
         }
 
-        if (top.Count == 0 && search.Text.Trim().Length > 0)
-            TextRenderer.DrawText(g, "No running app matches", fName, new Rectangle(pad, headH, w - 2 * pad, rowH), Dim,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-
         g.SmoothingMode = SmoothingMode.None;
         g.DrawLine(PLine, 0, headH - S(4), w, headH - S(4));
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
-        // rows
+        if (tab == 0) PaintRam(g, w);
+        else if (tab == 1) PaintClosed(g, w, lf, rf, cf);
+        else PaintNetwork(g, w, lf, rf, cf);
+
+        // scrollbar
+        Rectangle track = ScrollTrackRect();
+        if (!track.IsEmpty)
+        {
+            g.FillRectangle(BTrack, track);
+            RoundFill(g, dragThumb ? BBlue : BBtn, ScrollThumbRect(), S(1));
+        }
+
+        // footer (not in the compressed widget): tabs on the left, the action button on the right
+        if (compact) return;
+        int fy = headH + BodyH();
+        g.SmoothingMode = SmoothingMode.None;
+        g.DrawLine(PLine, 0, fy, w, fy);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        for (int t = 0; t < 3; t++)
+        {
+            Rectangle tb = TabRect(t);
+            bool on = t == tab;
+            TextRenderer.DrawText(g, TabNames[t], fSmall, tb, on || t == hoverTab ? Fg : Dim, cf);
+            if (on) g.FillRectangle(BBlue, tb.X + S(6), tb.Bottom - S(2), tb.Width - S(12), S(2));
+        }
+        Rectangle cr = CleanRect();
+        if (tab == 1)
+        {
+            RoundFill(g, hoverClean && closed.Count > 0 ? BBlue : BBtn, cr, S(4));
+            TextRenderer.DrawText(g, "Clear list", fSmall, cr, closed.Count > 0 ? Color.White : Dim, cf);
+            return;
+        }
+        Brush cb = cleaning ? BBtn : cleanArmed ? BRed : hoverClean ? BBlue : BBtn;
+        RoundFill(g, cb, cr, S(4));
+        string ct = cleaning ? "Cleaning..." : cleanArmed ? "Sure? Click" : "Clean Cache";
+        TextRenderer.DrawText(g, ct, fSmall, cr, cleaning ? Dim : Color.White, cf);
+    }
+
+    void PaintRam(Graphics g, int w)
+    {
+        if (top.Count == 0 && search.Text.Trim().Length > 0)
+            TextRenderer.DrawText(g, "No running app matches", fName, new Rectangle(pad, headH, w - 2 * pad, rowH), Dim,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
         long maxB = top.Count > 0 ? Math.Max(1, top[0].Bytes) : 1;
         double maxC = top.Count > 0 ? Math.Max(0.1, top[0].Cpu) : 1;
         int nameX = pad + iconSz + S(8);
-        for (int i = 0; i < top.Count; i++)
+        int last = Math.Min(top.Count, scroll + VisibleRows());
+        for (int i = scroll; i < last; i++)
         {
             Entry en = top[i];
-            int y = headH + i * rowH;
+            int y = headH + (i - scroll) * rowH;
             if (i == hover) g.FillRectangle(BHover, 0, y, w, rowH);
 
             g.DrawImage(en.Icon ?? defIcon, new Rectangle(pad, y + (rowH - iconSz) / 2, iconSz, iconSz));
@@ -563,28 +984,114 @@ class Widget : Form
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             }
         }
+    }
 
-        // footer (not in the compressed widget)
-        if (compact) return;
-        int fy = headH + Math.Max(top.Count, 1) * rowH;
+    // the Closed list; in the mini view icons only (the header names the app you point at)
+    void PaintClosed(Graphics g, int w, TextFormatFlags lf, TextFormatFlags rf, TextFormatFlags cf)
+    {
+        if (closed.Count == 0)
+        {
+            TextRenderer.DrawText(g, compact ? "None closed yet" : "No apps closed yet", fName, new Rectangle(pad, headH, w - 2 * pad, rowH), Dim, lf);
+            return;
+        }
+        int nameX = pad + iconSz + S(8);
+        int last = Math.Min(closed.Count, scroll + VisibleRows());
+        for (int i = scroll; i < last; i++)
+        {
+            Closed c = closed[i];
+            int y = headH + (i - scroll) * rowH;
+            if (i == hover) g.FillRectangle(BHover, 0, y, w, rowH);
+            g.DrawImage(c.Icon ?? defIcon, new Rectangle(pad, y + (rowH - iconSz) / 2, iconSz, iconSz));
+
+            Rectangle br = BtnRect(i);
+            int agoW = S(70), agoRight = br.Left - S(8);
+            TextRenderer.DrawText(g, Ago(c.When), fSmall, new Rectangle(agoRight - agoW, y, agoW, rowH), Dim, rf);
+            if (!compact)
+                TextRenderer.DrawText(g, c.Display, fName, new Rectangle(nameX, y, agoRight - agoW - S(6) - nameX, rowH), Fg, lf);
+
+            // reopen button
+            if (i == hover) RoundFill(g, hoverBtn ? BBlue : BBtn, br, S(4));
+            TextRenderer.DrawText(g, "\uE72C", fIcon, br, i == hover ? Color.White : Faint, cf);
+        }
+    }
+
+    static readonly SolidBrush BGreen = new SolidBrush(Color.FromArgb(46, 204, 113));
+    Brush StateBrush() { return netState == 2 ? BGreen : netState == 1 ? (Brush)BAmber : BRed; }
+    string StateText() { return netState == 2 ? "Internet connected" : netState == 1 ? "Connected, no internet" : "Not connected"; }
+
+    // Wi-Fi, Ethernet or a globe for anything else
+    static string NetGlyph(NetRow n)
+    {
+        if (n == null) return "\uE774";
+        return n.Wifi ? "\uE701" : n.Wired ? "\uE839" : "\uE774";
+    }
+
+    void PaintNetwork(Graphics g, int w, TextFormatFlags lf, TextFormatFlags rf, TextFormatFlags cf)
+    {
+        // first line: internet status
+        int d = S(8);
+        g.FillEllipse(StateBrush(), pad, headH + (rowH - d) / 2, d, d);
+        TextRenderer.DrawText(g, StateText(), fName, new Rectangle(pad + S(16), headH, w - 2 * pad - S(16), rowH), Fg, lf);
+
+        // one line per adapter: icon + name, IPv4 (click to copy), link speed
+        int ay = headH + rowH;
+        if (nets.Count == 0)
+            TextRenderer.DrawText(g, "No network adapter", fName, new Rectangle(pad, ay, w - 2 * pad, rowH), Dim, lf);
+        for (int i = 0; i < nets.Count; i++)
+        {
+            NetRow n = nets[i];
+            int y = ay + i * rowH;
+            if (i == hoverNet) g.FillRectangle(BHover, 0, y, w, rowH);
+            TextRenderer.DrawText(g, NetGlyph(n), fIcon, new Rectangle(pad, y, S(16), rowH), Dim, cf);
+            TextRenderer.DrawText(g, n.Name, fSmall, new Rectangle(pad + S(20), y, S(66), rowH), Dim, lf);
+            TextRenderer.DrawText(g, n.Ip, fName, new Rectangle(pad + S(88), y, S(118), rowH), Fg, lf);
+            TextRenderer.DrawText(g, FmtLink(n.Speed), fSmall, new Rectangle(w - pad - S(70), y, S(70), rowH), Dim, rf);
+        }
+
+        // live speed
+        int sy = NetSpeedY();
+        int half = (w - 2 * pad) / 2;
+        TextRenderer.DrawText(g, "\u2193 Download", fSmall, new Rectangle(pad, sy + S(4), half, S(16)), Dim, lf);
+        TextRenderer.DrawText(g, FmtRate(netDown), fHead, new Rectangle(pad, sy + S(20), half, S(24)), Fg, lf);
+        TextRenderer.DrawText(g, "\u2191 Upload", fSmall, new Rectangle(pad + half, sy + S(4), half, S(16)), Dim, lf);
+        TextRenderer.DrawText(g, FmtRate(netUp), fHead, new Rectangle(pad + half, sy + S(20), half, S(24)), Fg, lf);
+
+        // public IP: checked only when clicked
+        Rectangle ir = NetIpRowRect();
         g.SmoothingMode = SmoothingMode.None;
-        g.DrawLine(PLine, 0, fy, w, fy);
-        Rectangle cr = CleanRect();
-        Rectangle fr = new Rectangle(pad, fy, cr.Left - S(8) - pad, footH);
-        string left = status ?? ("widget uses " + Fmt(selfBytes));
-        TextRenderer.DrawText(g, left, fSmall, fr, status != null ? Warm : Faint,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+        g.DrawLine(PLine, 0, ir.Y, w, ir.Y);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        Brush cb = cleaning ? BBtn : cleanArmed ? BRed : hoverClean ? BBlue : BBtn;
-        RoundFill(g, cb, cr, S(4));
-        string ct = cleaning ? "Cleaning..." : cleanArmed ? "Sure? Click" : "Clean Cache";
-        TextRenderer.DrawText(g, ct, fSmall, cr, cleaning ? Dim : Color.White,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        if (hoverNet == -2 && !hoverIpBtn) g.FillRectangle(BHover, ir);
+        TextRenderer.DrawText(g, "Public IP", fSmall, new Rectangle(pad, ir.Y, S(84), rowH), Dim, lf);
+        string pv = ipChecking ? "checking\u2026" : publicIp ?? "click to check";
+        TextRenderer.DrawText(g, pv, fName, new Rectangle(pad + S(88), ir.Y, S(150), rowH),
+            publicIp != null && !ipChecking ? Fg : Color.FromArgb(120, 170, 250), lf);
+        Rectangle ib = IpBtnRect();
+        if (!ib.IsEmpty)
+        {
+            if (hoverIpBtn) RoundFill(g, BBtn, ib, S(4));
+            TextRenderer.DrawText(g, "\uE72C", fIcon, ib, hoverIpBtn ? Color.White : Faint, cf);
+        }
+    }
+
+    // mini speed meter: status dot + connection icon + adapter name, then download / upload
+    void PaintMiniNet(Graphics g, int w, TextFormatFlags lf, TextFormatFlags cf)
+    {
+        NetRow n = nets.Count > 0 ? nets[0] : null;
+        int d = S(8);
+        g.FillEllipse(StateBrush(), pad, S(8) + (S(22) - d) / 2, d, d);
+        TextRenderer.DrawText(g, NetGlyph(n), fIcon, new Rectangle(pad + S(14), S(8), S(18), S(22)), Fg, cf);
+        string name = status ?? (n != null ? n.Name : "Not connected");
+        TextRenderer.DrawText(g, name, fSmall, new Rectangle(pad + S(36), S(8), CompressRect().Left - S(6) - pad - S(36), S(22)),
+            status != null ? Warm : Dim, lf);
+        int half = (w - 2 * pad) / 2;
+        TextRenderer.DrawText(g, "\u2193 " + FmtRate(netDown), fHead, new Rectangle(pad, S(34), half, S(26)), Fg, lf);
+        TextRenderer.DrawText(g, "\u2191 " + FmtRate(netUp), fHead, new Rectangle(pad + half, S(34), half, S(26)), Fg, lf);
     }
 
     Rectangle PinRect() { return new Rectangle(W - pad - S(22), S(8), S(22), S(22)); }
     Rectangle CompressRect() { return new Rectangle(PinRect().Left - S(4) - S(22), S(8), S(22), S(22)); }
-    Rectangle SearchRect() { return compact ? Rectangle.Empty : new Rectangle(pad, S(50), W - 2 * pad, S(28)); }
+    Rectangle SearchRect() { return compact || tab != 0 ? Rectangle.Empty : new Rectangle(pad, S(50), W - 2 * pad, S(28)); }
 
     void TogglePin() { onTop = !onTop; TopMost = onTop; SaveSettings(); Invalidate(); }
 
@@ -672,28 +1179,51 @@ class Widget : Form
     Rectangle CleanRect()
     {
         if (compact) return Rectangle.Empty;
-        int fy = headH + Math.Max(top.Count, 1) * rowH;
+        int fy = headH + BodyH();
         int bw = S(92), bh = S(20);
         return new Rectangle(ClientSize.Width - pad - bw, fy + (footH - bh) / 2, bw, bh);
     }
 
     // ------------------------------------------------------------------ mouse
+    // index into the current list (top or closed), or -1
     int RowAt(Point p)
     {
-        if (p.Y < headH) return -1;
-        int i = (p.Y - headH) / rowH;
-        return i < top.Count ? i : -1;
+        if (p.Y < headH || tab == 2) return -1;
+        int k = (p.Y - headH) / rowH;
+        if (k >= VisibleRows()) return -1;
+        int i = scroll + k;
+        return i < ListCount() ? i : -1;
+    }
+
+    // a little wider than the drawn bar, so it is easy to grab
+    Rectangle ScrollHitRect()
+    {
+        Rectangle tr = ScrollTrackRect();
+        return tr.IsEmpty ? tr : new Rectangle(W - S(10), tr.Y, S(10), tr.Height);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        int r = RowAt(e.Location);
+        if (dragThumb)
+        {
+            Rectangle tr = ScrollTrackRect(), th = ScrollThumbRect();
+            int room = tr.Height - th.Height, n = ListCount() - VisibleRows();
+            if (room > 0 && n > 0)
+                ScrollTo((int)Math.Round((double)(e.Y - dragOffY - tr.Y) * n / room));
+            return;
+        }
+        bool overBar = ScrollHitRect().Contains(e.Location);
+        int r = overBar ? -1 : RowAt(e.Location);
         bool hb = r >= 0 && BtnRect(r).Contains(e.Location);
         bool hc = CleanRect().Contains(e.Location);
         bool hp = PinRect().Contains(e.Location);
         bool hk = CompressRect().Contains(e.Location);
-        if (hk != hoverCompress) { hoverCompress = hk; Invalidate(); }
+        int ht = TabAt(e.Location);
+        int hn = NetAt(e.Location);
+        bool hib = IpBtnRect().Contains(e.Location);
+        if (hk != hoverCompress || ht != hoverTab || hn != hoverNet || hib != hoverIpBtn)
+        { hoverCompress = hk; hoverTab = ht; hoverNet = hn; hoverIpBtn = hib; Invalidate(); }
         if (pressed && e.Button == MouseButtons.Left &&
             (Math.Abs(e.X - pressAt.X) > SystemInformation.DragSize.Width || Math.Abs(e.Y - pressAt.Y) > SystemInformation.DragSize.Height))
         {
@@ -708,7 +1238,13 @@ class Widget : Form
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (hover != -1 || hoverClean || hoverPin || hoverCompress) { hover = -1; hoverBtn = false; hoverClean = false; hoverPin = false; hoverCompress = false; Invalidate(); }
+        if (dragThumb) return;
+        if (hover != -1 || hoverClean || hoverPin || hoverCompress || hoverTab != -1 || hoverNet != -1 || hoverIpBtn)
+        {
+            hover = -1; hoverBtn = false; hoverClean = false; hoverPin = false; hoverCompress = false;
+            hoverTab = -1; hoverNet = -1; hoverIpBtn = false;
+            Invalidate();
+        }
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -719,15 +1255,37 @@ class Widget : Form
 
         if (PinRect().Contains(e.Location)) { TogglePin(); return; }
         if (CompressRect().Contains(e.Location)) { ToggleCompress(); return; }
+        int t = TabAt(e.Location);
+        if (t >= 0) { SetTab(t); return; }
+        if (ScrollHitRect().Contains(e.Location))
+        {
+            Rectangle th = ScrollThumbRect();
+            if (e.Y < th.Y || e.Y >= th.Bottom)
+            {
+                // click on the track: jump so the thumb is centred under the mouse
+                Rectangle tr = ScrollTrackRect();
+                int room = tr.Height - th.Height, n = ListCount() - VisibleRows();
+                if (room > 0) ScrollTo((int)Math.Round((double)(e.Y - th.Height / 2 - tr.Y) * n / room));
+                th = ScrollThumbRect();
+            }
+            dragThumb = true; dragOffY = e.Y - th.Y;
+            Invalidate();
+            return;
+        }
         if (CpuHeadRect().Contains(e.Location) || RamHeadRect().Contains(e.Location))
         {
             bool cpu = CpuHeadRect().Contains(e.Location);
-            if (cpu != sortCpu) { sortCpu = cpu; SaveSettings(); Sample(); FitHeight(); Invalidate(); }
+            if (cpu != sortCpu) { sortCpu = cpu; scroll = 0; SaveSettings(); Sample(); FitHeight(); Invalidate(); }
             return;
         }
         if (SearchRect().Contains(e.Location)) { search.Focus(); return; }
         if (CleanRect().Contains(e.Location))
         {
+            if (tab == 1)
+            {
+                if (closed.Count > 0) { ClearClosed(); hover = -1; FitHeight(); Invalidate(); BeginInvoke((MethodInvoker)Trim); }
+                return;
+            }
             if (cleaning) return;
             if (cleanArmed) StartClean();
             else { cleanArmed = true; cleanUntil = DateTime.Now.AddSeconds(3); }
@@ -735,7 +1293,29 @@ class Widget : Form
             return;
         }
         cleanArmed = false;
+
+        if (tab == 2)
+        {
+            int n = NetAt(e.Location);
+            if (n >= 0) { CopyText(nets[n].Ip); return; }
+            if (n == -2)
+            {
+                if (IpBtnRect().Contains(e.Location) || publicIp == null) CheckPublicIp();
+                else CopyText(publicIp);
+                return;
+            }
+            pressed = true; pressAt = e.Location;
+            return;
+        }
+
         int r = RowAt(e.Location);
+        if (tab == 1)
+        {
+            if (r >= 0 && (BtnRect(r).Contains(e.Location) || e.Clicks == 2)) { pressed = false; Reopen(closed[r]); return; }
+            pressed = true; pressAt = e.Location;
+            return;
+        }
+
         if (r >= 0 && BtnRect(r).Contains(e.Location))
         {
             Entry en = top[r];
@@ -750,7 +1330,12 @@ class Widget : Form
         pressed = true; pressAt = e.Location;
     }
 
-    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); pressed = false; }
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        pressed = false;
+        if (dragThumb) { dragThumb = false; Invalidate(); }
+    }
 
     protected override void WndProc(ref Message m)
     {
@@ -826,6 +1411,7 @@ class Widget : Form
     {
         string name = en.Key.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? en.Key.Substring(0, en.Key.Length - 4) : en.Key;
         int ok = 0, fail = 0;
+        en.HadWindow = true; // ended from here: show it in the Closed tab so it can be reopened
         foreach (Process p in Process.GetProcessesByName(name))
         {
             try { if (p.SessionId == mySession) { p.Kill(); ok++; } }
@@ -938,6 +1524,11 @@ class Widget : Form
     {
         ContextMenuStrip m = new ContextMenuStrip();
 
+        ToolStripMenuItem itUse = new ToolStripMenuItem("Widget uses " + Fmt(selfBytes));
+        itUse.Enabled = false;
+        m.Items.Add(itUse);
+        m.Items.Add(new ToolStripSeparator());
+
         ToolStripMenuItem itTop = new ToolStripMenuItem("Always on top");
         itTop.Checked = onTop;
         itTop.Click += delegate { TogglePin(); };
@@ -958,6 +1549,17 @@ class Widget : Form
             itRows.DropDownItems.Add(it);
         }
         m.Items.Add(itRows);
+
+        ToolStripMenuItem itMini = new ToolStripMenuItem("Apps to show in mini");
+        foreach (int n in new int[] { 5, 10, 15, 20 })
+        {
+            int v = n;
+            ToolStripMenuItem it = new ToolStripMenuItem(v.ToString());
+            it.Checked = miniRows == v;
+            it.Click += delegate { miniRows = v; SaveSettings(); Sample(); FitHeight(); Invalidate(); BeginInvoke((MethodInvoker)Trim); };
+            itMini.DropDownItems.Add(it);
+        }
+        m.Items.Add(itMini);
 
         ToolStripMenuItem itInt = new ToolStripMenuItem("Refresh every");
         foreach (int n in new int[] { 2, 3, 5, 10 })
@@ -1022,6 +1624,8 @@ class Widget : Form
                 maxRows = Math.Max(5, Math.Min(15, (int)k.GetValue("Rows", 12)));
                 interval = Math.Max(1000, (int)k.GetValue("Interval", 3000));
                 compact = (int)k.GetValue("Compact", 0) == 1;
+                miniRows = Math.Max(5, Math.Min(20, (int)k.GetValue("MiniRows", 10)));
+                tab = Math.Max(0, Math.Min(2, (int)k.GetValue("Tab", 0)));
             }
         }
         SetDims();
@@ -1051,6 +1655,8 @@ class Widget : Form
             k.SetValue("SortCpu", sortCpu ? 1 : 0);
             k.SetValue("Rows", maxRows); k.SetValue("Interval", interval);
             k.SetValue("Compact", compact ? 1 : 0);
+            k.SetValue("MiniRows", miniRows);
+            k.SetValue("Tab", tab);
         }
     }
 

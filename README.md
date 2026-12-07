@@ -6,11 +6,28 @@ A tiny desktop widget for Windows 10/11 that lists the apps using the most RAM, 
 
 ### Mini view
 
-Click the **compress button** (next to the pin) to fold the widget into a small 5-row view. Click it again to get the full widget back. The widget remembers which view you left it in.
+Click the **compress button** (next to the pin) to fold the widget into a small view. Click it again to get the full widget back. The mini view matches the tab you are on, and the widget remembers the view and the tab you left it in.
 
 ![mini view](screenshot-compact.png)
 
-The mini view shows the top 5 apps as icons, with their CPU and RAM. Point at a row to see the app's name in the header. The search box, column headings and Clean Cache are hidden; open the full view to use them.
+- **RAM tab → mini app list**: the top apps as icons, with their CPU and RAM (10 by default). To choose how many, right-click the widget and pick **Apps to show in mini**: 5, 10, 15 or 20. Point at a row to see the app's name in the header.
+- **Closed tab → mini closed list**: closed apps as icons with "how long ago" and a reopen button.
+- **Network tab → mini speed meter**: just the download ↓ and upload ↑ speed, a Wi-Fi or LAN icon with the adapter name, and a dot:
+  - green = internet works
+  - yellow = connected to LAN / Wi-Fi, but no internet
+  - red = not connected
+
+  The dot uses Windows' own check (the same as the taskbar network icon), so the widget sends nothing to check it.
+
+The search box, column headings, tabs and Clean Cache are hidden in the mini view; open the full view to use them.
+
+### Tabs: RAM, Closed, Network
+
+The tabs are at the bottom of the full widget, left of the Clean Cache button:
+
+- **RAM**: the app list. It lists up to 50 apps; scroll with the mouse wheel, or drag the thin scrollbar on the right, to see more than fit on screen.
+- **Closed**: the last 20 apps you closed (or ended from the widget), with how long ago. Click the reopen button, or double-click the row, to start the app again. **Clear list** empties it. The list starts empty each time the widget starts.
+- **Network**: whether the internet works (same dot as above), your LAN / Wi-Fi adapters with their IP address and link speed, plus live download and upload speed. Click an IP to copy it. **Public IP: click to check** looks up your internet IP once, only when you click it (it asks `api.ipify.org`). Nothing is sent anywhere otherwise. The network info is only read while this tab is open.
 
 ## Install
 
@@ -39,7 +56,9 @@ Or download `RamWidget.exe` from [Releases](https://github.com/fahad-poran/RamWi
   - ask every running app to hand back RAM it is not actively using, and
   - delete temp files older than 24 hours from `%TEMP%`, `C:\Windows\Temp`, `CrashDumps` and the Windows web cache. Files that are in use, read-only or newer than 24 hours are left alone.
 - Drag the widget anywhere; it remembers where you put it.
-- Right-click for options: Always on top, number of apps (8/10/12/15), refresh rate, Start with Windows, Open Task Manager, Close.
+- **Mouse wheel** over the list scrolls through up to 50 apps.
+- Short messages (an app was ended, an IP was copied, Clean Cache results) show for a few seconds in the header.
+- Right-click for options and info: how much RAM the widget uses, Always on top, rows to show (8/10/12/15), apps to show in mini (5/10/15/20), refresh rate, Start with Windows, Open Task Manager, Close.
 
 Windows' own core processes (csrss, svchost, dwm, ...) are hidden so they can't be ended by mistake. Apps running as administrator can only be ended if the widget also runs as administrator.
 
