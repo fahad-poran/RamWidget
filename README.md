@@ -1,6 +1,6 @@
 # RAM Widget
 
-A tiny desktop widget for Windows 10/11 that lists the apps using the most RAM, with their icons, and lets you end any of them with one click. It uses only about **4–10 MB of RAM** itself.
+A tiny desktop widget for Windows 10/11 that lists the apps using the most RAM, with their icons, and lets you end any of them with one click. It uses only about **3–7 MB of RAM** itself ([details](#how-much-ram-it-uses)).
 
 ![screenshot](screenshot.png)
 
@@ -19,6 +19,8 @@ Click the **compress button** (next to the pin) to fold the widget into a small 
 
   The dot uses Windows' own check (the same as the taskbar network icon), so the widget sends nothing to check it.
 
+  ![mini speed meter](screenshot-mini-network.png)
+
 The search box, column headings, tabs and Clean Cache are hidden in the mini view; open the full view to use them.
 
 ### Tabs: RAM, Closed, Network
@@ -27,7 +29,9 @@ The tabs are at the bottom of the full widget, left of the Clean Cache button:
 
 - **RAM**: the app list. It lists up to 50 apps; scroll with the mouse wheel, or drag the thin scrollbar on the right, to see more than fit on screen.
 - **Closed**: the last 20 apps you closed (or ended from the widget), with how long ago. Click the reopen button, or double-click the row, to start the app again. **Clear list** empties it. The list starts empty each time the widget starts.
-- **Network**: whether the internet works (same dot as above), your LAN / Wi-Fi adapters with their IP address and link speed, plus live download and upload speed. Click an IP to copy it. **Public IP: click to check** looks up your internet IP once, only when you click it (it asks `api.ipify.org`). Nothing is sent anywhere otherwise. The network info is only read while this tab is open.
+- **Network**: whether the internet works (same dot as above), your LAN / Wi-Fi adapters with their IP address and link speed, plus live download and upload speed. Click an IP to copy it. **Public IP: click to check** looks up your internet IP once, only when you click it (it asks `api.ipify.org`). Nothing is sent anywhere otherwise. The network info is only read while this tab is open, every second by default. To change that, right-click the widget and pick **Network refresh**: 1, 2 or 3 seconds.
+
+![Network tab](screenshot-network.png)
 
 ## Install
 
@@ -58,7 +62,7 @@ Or download `RamWidget.exe` from [Releases](https://github.com/fahad-poran/RamWi
 - Drag the widget anywhere; it remembers where you put it.
 - **Mouse wheel** over the list scrolls through up to 50 apps.
 - Short messages (an app was ended, an IP was copied, Clean Cache results) show for a few seconds in the header.
-- Right-click for options and info: how much RAM the widget uses, Always on top, rows to show (8/10/12/15), apps to show in mini (5/10/15/20), refresh rate, Start with Windows, Open Task Manager, Close.
+- Right-click for options and info: how much RAM the widget uses, Always on top, rows to show (8/10/12/15), apps to show in mini (5/10/15/20), refresh rate, network refresh (1/2/3 s), Start with Windows, Open Task Manager, Close.
 
 Windows' own core processes (csrss, svchost, dwm, ...) are hidden so they can't be ended by mistake. Apps running as administrator can only be ended if the widget also runs as administrator.
 
@@ -78,9 +82,24 @@ Needs nothing but Windows (it uses the C# compiler that ships with .NET Framewor
 .\build.ps1
 ```
 
+## How much RAM it uses
+
+Measured on Windows 11 with Task Manager's number (private working set), v1.6.0:
+
+| View | RAM |
+|---|---|
+| Mini view, RAM tab | 2.6 – 3.2 MB |
+| Closed tab | 3 – 4 MB |
+| RAM tab (full) | 3.5 – 5 MB |
+| Network tab, full or mini, 1 s refresh | 3 – 4.6 MB |
+| Just after a **Public IP** check | about 6.6 MB |
+
+It goes up and down a little as Windows hands memory back; once a minute the widget returns what it doesn't need. The right-click menu shows the current number at the top.
+
 ## Why it is so light
 
 - reads every process's memory with one `NtQuerySystemInformation` call into a reused buffer (no WMI, no perf counters)
 - shows *private working set*, the same number as Task Manager
 - one self-drawn window with no child controls; the right-click menu only exists while it is open
 - icons and names are looked up once per app and cached
+- the network is only read while the Network tab is open; the internet dot asks Windows instead of sending anything

@@ -180,6 +180,8 @@ class Widget : Form
     bool hoverIpBtn;
 
     int maxRows = 12, interval = 3000;
+    int netInterval = 1000;        // Network tab refresh (1 / 2 / 3 s), its own timer
+    System.Windows.Forms.Timer netTimer;
     bool onTop;
 
     readonly Dictionary<string, Entry> map = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
@@ -256,7 +258,7 @@ class Widget : Form
         timer.Interval = interval;
         timer.Tick += delegate
         {
-            if (Visible) { Sample(); if (tab == 2) SampleNet(); FitHeight(); Invalidate(); }
+            if (Visible) { Sample(); FitHeight(); Invalidate(); }
             else { Native.GlobalMemoryStatusEx(ref mem); SampleSysCpu(); } // hidden: only keep the tray tooltip fresh
             UpdateTrayText();
             // every ~minute: clear short-lived garbage and give the pages back to Windows
@@ -264,6 +266,12 @@ class Widget : Form
         };
         CreateTray();
         timer.Start();
+
+        // network speed has its own, faster timer; it only runs while the Network tab is shown
+        netTimer = new System.Windows.Forms.Timer();
+        netTimer.Interval = netInterval;
+        netTimer.Tick += delegate { if (Visible && tab == 2) { SampleNet(); Invalidate(); } else netTimer.Stop(); };
+        UpdateNetTimer();
     }
 
     protected override CreateParams CreateParams
@@ -706,6 +714,19 @@ class Widget : Form
         return -1;
     }
 
+    void UpdateNetTimer()
+    {
+        if (netTimer == null) return;
+        netTimer.Interval = netInterval;
+        if (Visible && tab == 2) netTimer.Start(); else netTimer.Stop();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        UpdateNetTimer();
+    }
+
     void SetTab(int t)
     {
         if (t == tab || compact) return;
@@ -717,6 +738,7 @@ class Widget : Form
         SetDims();
         search.Visible = tab == 0;
         Sample(); FitHeight(); SaveSettings(); Invalidate();
+        UpdateNetTimer();
         BeginInvoke((MethodInvoker)Trim);
     }
 
@@ -1572,6 +1594,17 @@ class Widget : Form
         }
         m.Items.Add(itInt);
 
+        ToolStripMenuItem itNet = new ToolStripMenuItem("Network refresh");
+        foreach (int n in new int[] { 1, 2, 3 })
+        {
+            int v = n * 1000;
+            ToolStripMenuItem it = new ToolStripMenuItem(n == 1 ? "1 second" : n + " seconds");
+            it.Checked = netInterval == v;
+            it.Click += delegate { netInterval = v; UpdateNetTimer(); SaveSettings(); };
+            itNet.DropDownItems.Add(it);
+        }
+        m.Items.Add(itNet);
+
         ToolStripMenuItem itRun = new ToolStripMenuItem("Start with Windows");
         itRun.Checked = IsAutoStart();
         itRun.Click += delegate { SetAutoStart(!IsAutoStart()); };
@@ -1626,6 +1659,7 @@ class Widget : Form
                 compact = (int)k.GetValue("Compact", 0) == 1;
                 miniRows = Math.Max(5, Math.Min(20, (int)k.GetValue("MiniRows", 10)));
                 tab = Math.Max(0, Math.Min(2, (int)k.GetValue("Tab", 0)));
+                netInterval = Math.Max(1, Math.Min(3, (int)k.GetValue("NetRefresh", 1))) * 1000;
             }
         }
         SetDims();
@@ -1657,13 +1691,14 @@ class Widget : Form
             k.SetValue("Compact", compact ? 1 : 0);
             k.SetValue("MiniRows", miniRows);
             k.SetValue("Tab", tab);
+            k.SetValue("NetRefresh", netInterval / 1000);
         }
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         SaveSettings();
-        timer.Stop();
+        timer.Stop(); netTimer.Stop();
         if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
         if (trayIcon != null) { Native.DestroyIcon(trayIcon.Handle); trayIcon = null; }
         Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
